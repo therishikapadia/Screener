@@ -42,6 +42,7 @@ import {
   Legend,
   CartesianGrid
 } from 'recharts';
+import { calculateFactorScore, calculateActionIndicator } from '../lib/stock-analysis';
 
 // Types
 interface Transaction {
@@ -87,6 +88,7 @@ interface StockQuote {
   fiftyDayAverage?: number | null;
   revenueGrowth?: number | null;
   earningsGrowth?: number | null;
+  eps?: number | null;
 }
 
 const DEFAULT_METRIC_OPTIONS = [
@@ -879,59 +881,39 @@ export default function Dashboard() {
         const unrealizedReturn = totalCost > 0 ? (unrealizedPl / totalCost) * 100 : 0;
         const realizedPl = metrics.totalSoldIncome - metrics.totalSoldCost;
 
-        // Custom Score Calculations (Weighted Normalized Quant-Heuristic)
-        const roce = quote.roce || 12;
-        const roc = quote.roc || 10;
-        const growth = quote.revenueGrowth || quote.earningsGrowth || 12;
-        
-        // Momentum (Relative Strength): use regular market price distance from 50 DMA
-        const fiftyDma = quote.fiftyDayAverage || currentPrice;
-        const rawRs = fiftyDma > 0 ? ((currentPrice - fiftyDma) / fiftyDma) * 100 : 0;
-        
-        // Normalize values to 0-100 scale
-        const roceNorm = Math.min(100, Math.max(0, roce * 4));
-        const rocNorm = Math.min(100, Math.max(0, roc * 4.5));
-        const growthNorm = Math.min(100, Math.max(0, growth * 4));
-        const rsNorm = Math.min(100, Math.max(0, (rawRs + 20) * 2.5)); // scales -20% to +20% momentum range
-        
-        const pbVal = quote.pbRatio || 2.5;
-        const indPb = quote.industryPb || 2.5;
-        const valPenaltyNorm = pbVal > indPb ? Math.min(100, Math.max(0, ((pbVal / indPb) - 1) * 50)) : 0;
-        
-        const expectedReturnScore = Math.max(0, Math.min(100, Math.round(
-          0.35 * roceNorm + 
-          0.25 * rocNorm + 
-          0.20 * growthNorm + 
-          0.20 * rsNorm - 
-          0.10 * valPenaltyNorm
-        )));
+        // Calculate factor score and action indicator using the new modular model
+        const getSectorPe = (sec?: string | null): number => {
+          if (!sec) return 25;
+          const s = sec.toLowerCase();
+          if (s.includes('tech') || s.includes('software')) return 35;
+          if (s.includes('consumer') || s.includes('retail')) return 28;
+          if (s.includes('health') || s.includes('pharm') || s.includes('biotech')) return 25;
+          if (s.includes('finance') || s.includes('bank') || s.includes('insurance')) return 15;
+          if (s.includes('energy') || s.includes('oil') || s.includes('gas')) return 12;
+          if (s.includes('utility') || s.includes('utilities')) return 15;
+          if (s.includes('industrial') || s.includes('manufacturing')) return 20;
+          return 20;
+        };
 
-        // Fair Value: Earnings/Valuation multiple hybrid + growth adjustment
-        const pe = quote.peRatio || null;
-        const sector = quote.sector || '';
-        const industryPe = sector.toLowerCase().includes('tech') ? 35 : sector.toLowerCase().includes('consumer') ? 28 : sector.toLowerCase().includes('health') ? 25 : 20;
-        
-        let valuationRatio = 1.0;
-        if (pe && pe > 0) {
-          valuationRatio = industryPe / pe;
-        } else if (pbVal && indPb) {
-          valuationRatio = indPb / pbVal;
-        }
-        
-        // Bound the valuation multiplier to prevent unrealistic spikes (0.4x to 2.5x)
-        const boundedValuationRatio = Math.min(2.5, Math.max(0.4, valuationRatio));
-        const growthFactor = 1 + (Math.min(50, Math.max(-20, growth)) / 100);
-        
-        const customFv = customFairValues[ticker];
-        const formulaFv = currentPrice * boundedValuationRatio * growthFactor;
-        const fairValue = customFv !== undefined ? customFv : parseFloat(formulaFv.toFixed(2));
-        const marginOfSafety = fairValue > 0 ? ((fairValue - currentPrice) / fairValue) * 100 : 0;
+        const financialsInput = {
+          currentPrice,
+          eps: quote.eps,
+          peRatio: quote.peRatio,
+          sectorPe: getSectorPe(quote.sector),
+          roce: quote.roce,
+          growthRate: quote.revenueGrowth || quote.earningsGrowth,
+          debtToEquity: quote.debtToEquity != null ? quote.debtToEquity / 100 : null, // Convert % to ratio (e.g. 40% -> 0.4)
+          dma50: quote.fiftyDayAverage || currentPrice,
+          customFairValue: customFairValues[ticker] !== undefined ? customFairValues[ticker] : null
+        };
 
-        let action = 'HOLD';
-        if (marginOfSafety > 20) action = 'STRONG BUY';
-        else if (marginOfSafety > 10) action = 'ACCUMULATE';
-        else if (marginOfSafety < -20) action = 'STRONG SELL';
-        else if (marginOfSafety < -10) action = 'REDUCE';
+        const factorScoreResult = calculateFactorScore(financialsInput);
+        const actionIndicatorResult = calculateActionIndicator(financialsInput);
+
+        const expectedReturnScore = factorScoreResult.compositeScore;
+        const fairValue = actionIndicatorResult.fairValue;
+        const marginOfSafety = actionIndicatorResult.marginOfSafety;
+        const action = actionIndicatorResult.action;
 
         return {
           ticker,
@@ -1885,8 +1867,8 @@ export default function Dashboard() {
                           )}
                           {visibleMetrics.includes('buySellSuggestion') && (
                             <td className="py-3 px-4 text-right font-mono text-[11px]">
-                              <div className="font-semibold text-white">FV: ₹{h.fairValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</div>
-                              <div className="text-[9px] text-[var(--text-muted)]">MoS: {h.marginOfSafety.toFixed(1)}%</div>
+                              <div className="font-semibold text-white">FV: {h.fairValue !== null && h.fairValue !== undefined ? `₹${h.fairValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : '-'}</div>
+                              <div className="text-[9px] text-[var(--text-muted)]">MoS: {h.marginOfSafety !== null && h.marginOfSafety !== undefined ? `${h.marginOfSafety.toFixed(1)}%` : '-'}</div>
                               <span className={`inline-block text-[8px] font-bold px-1.5 py-0.25 mt-1 border ${
                                 h.action === 'STRONG BUY' ? 'border-emerald-500 bg-emerald-950/30 text-emerald-400 font-extrabold' : 
                                 h.action === 'ACCUMULATE' ? 'border-green-800 bg-green-950/20 text-green-500' : 

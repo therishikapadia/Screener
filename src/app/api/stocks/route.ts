@@ -112,6 +112,7 @@ export async function GET(request: Request) {
         // Extract revenue growth and earnings growth
         const revenueGrowth = financialData.revenueGrowth ? financialData.revenueGrowth * 100 : null;
         const earningsGrowth = financialData.earningsGrowth ? financialData.earningsGrowth * 100 : null;
+        const epsVal = quote.epsTrailingTwelveMonths || stats.trailingEps || summaryDetail.trailingEps || ((quote.trailingPE || summaryDetail.trailingPE) ? ((quote.regularMarketPrice || 0) / (quote.trailingPE || summaryDetail.trailingPE)) : null);
 
         return {
           symbol,
@@ -136,6 +137,7 @@ export async function GET(request: Request) {
           fiftyDayAverage: quote.fiftyDayAverage || summaryDetail.fiftyDayAverage || null,
           revenueGrowth: revenueGrowth ? parseFloat(revenueGrowth.toFixed(2)) : null,
           earningsGrowth: earningsGrowth ? parseFloat(earningsGrowth.toFixed(2)) : null,
+          eps: epsVal ? parseFloat(epsVal.toFixed(2)) : null,
           // Additional available metrics for dynamic addition
           peRatio: quote.trailingPE || summaryDetail.trailingPE || null,
           forwardPe: summaryDetail.forwardPE || null,
