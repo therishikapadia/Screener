@@ -34,7 +34,7 @@ export async function GET(request: Request) {
         let summary: any = null;
         try {
           summary = await yahooFinance.quoteSummary(symbol, {
-            modules: ['defaultKeyStatistics', 'financialData', 'summaryDetail'],
+            modules: ['defaultKeyStatistics', 'financialData', 'summaryDetail', 'assetProfile'],
           });
         } catch (e) {
           // Quote summary might fail for some indices or obscure stocks, proceed with fallback
@@ -71,12 +71,47 @@ export async function GET(request: Request) {
         // Industry P/B: Yahoo does not explicitly return industry average direct in quote.
         // We will mock/calculate a realistic industry benchmark based on sector, or provide a fallback.
         // Industry P/B averages: Technology (5-8x), Finance (1.5-2.5x), Energy (1.5-3x), Consumer (4-6x).
-        const sector = quote.sector || 'General';
+        const sector = summary?.assetProfile?.sector || quote.sector || 'General';
+        const industry = summary?.assetProfile?.industry || quote.industry || 'N/A';
+        
         let industryPB = 2.5;
         if (sector.toLowerCase().includes('tech')) industryPB = 6.2;
         else if (sector.toLowerCase().includes('financial') || sector.toLowerCase().includes('bank')) industryPB = 2.1;
         else if (sector.toLowerCase().includes('consumer') || sector.toLowerCase().includes('retail')) industryPB = 4.8;
         else if (sector.toLowerCase().includes('health') || sector.toLowerCase().includes('pharm')) industryPB = 5.0;
+
+        // Fetch general Indian news RSS from Economic Times
+        let etNews: any[] = [];
+        try {
+          const rssRes = await fetch('https://economictimes.indiatimes.com/rssfeedsdefault.cms', { next: { revalidate: 600 } });
+          const text = await rssRes.text();
+          const items = text.match(/<item>([\s\S]*?)<\/item>/g) || [];
+          etNews = items.slice(0, 4).map((itemXml: string) => {
+            const titleMatch = itemXml.match(/<title>([\s\S]*?)<\/title>/);
+            const linkMatch = itemXml.match(/<link>([\s\S]*?)<\/link>/);
+            const pubDateMatch = itemXml.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
+            
+            const title = titleMatch ? titleMatch[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim() : '';
+            const link = linkMatch ? linkMatch[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim() : '';
+            const pubDate = pubDateMatch ? pubDateMatch[1] : '';
+            
+            return {
+              id: 'et-' + Math.random().toString(36).substring(2, 9),
+              title: title,
+              publisher: 'Economic Times',
+              link: link,
+              providerPublishTime: pubDate ? Math.floor(new Date(pubDate).getTime() / 1000) : Math.floor(Date.now() / 1000),
+            };
+          });
+        } catch (e) {
+          console.warn('Failed to parse RSS feeds from Economic Times', e);
+        }
+
+        const aggregatedNews = [...news, ...etNews].slice(0, 6);
+
+        // Extract revenue growth and earnings growth
+        const revenueGrowth = financialData.revenueGrowth ? financialData.revenueGrowth * 100 : null;
+        const earningsGrowth = financialData.earningsGrowth ? financialData.earningsGrowth * 100 : null;
 
         return {
           symbol,
@@ -95,16 +130,20 @@ export async function GET(request: Request) {
           industryPb: industryPB,
           roce: roceVal ? parseFloat(roceVal.toFixed(2)) : null,
           roc: rocVal ? parseFloat(rocVal.toFixed(2)) : null,
-          sector: quote.sector || 'N/A',
-          industry: quote.industry || 'N/A',
+          sector,
+          industry,
+          twoHundredDayAverage: quote.twoHundredDayAverage || summaryDetail.twoHundredDayAverage || null,
+          fiftyDayAverage: quote.fiftyDayAverage || summaryDetail.fiftyDayAverage || null,
+          revenueGrowth: revenueGrowth ? parseFloat(revenueGrowth.toFixed(2)) : null,
+          earningsGrowth: earningsGrowth ? parseFloat(earningsGrowth.toFixed(2)) : null,
           // Additional available metrics for dynamic addition
           peRatio: quote.trailingPE || summaryDetail.trailingPE || null,
           forwardPe: summaryDetail.forwardPE || null,
           dividendYield: quote.dividendYield || summaryDetail.dividendYield ? (quote.dividendYield || summaryDetail.dividendYield) * 100 : null,
           debtToEquity: financialData.debtToEquity || null,
           profitMargin: financialData.profitMargins ? financialData.profitMargins * 100 : null,
-          news: news.map((item: any) => ({
-            id: item.uuid,
+          news: aggregatedNews.map((item: any) => ({
+            id: item.uuid || item.id,
             title: item.title,
             publisher: item.publisher,
             link: item.link,

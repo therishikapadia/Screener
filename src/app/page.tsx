@@ -23,7 +23,14 @@ import {
   Database,
   CheckCircle2,
   Sun,
-  Moon
+  Moon,
+  Mail,
+  Bell,
+  ArrowUpDown,
+  ShieldAlert,
+  Activity,
+  Copy,
+  Check
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -76,9 +83,15 @@ interface StockQuote {
   profitMargin?: number | null;
   news?: any[];
   error?: boolean;
+  twoHundredDayAverage?: number | null;
+  fiftyDayAverage?: number | null;
+  revenueGrowth?: number | null;
+  earningsGrowth?: number | null;
 }
 
 const DEFAULT_METRIC_OPTIONS = [
+  { key: 'expectedReturn', label: 'Expected Return Score' },
+  { key: 'buySellSuggestion', label: 'Valuation & Action' },
   { key: 'pbRatio', label: 'P/B Ratio' },
   { key: 'industryPb', label: 'Industry P/B' },
   { key: 'roce', label: 'ROCE (%)' },
@@ -118,9 +131,58 @@ export default function Dashboard() {
   
   // Custom Visible Metrics Toggles
   const [visibleMetrics, setVisibleMetrics] = useState<string[]>([
-    'pbRatio', 'industryPb', 'roce', 'roc', 'beta'
+    'expectedReturn', 'buySellSuggestion', 'pbRatio', 'industryPb', 'roce', 'roc', 'beta'
   ]);
   const [showMetricConfig, setShowMetricConfig] = useState<boolean>(false);
+
+  // Sorting state
+  const [sortBy, setSortBy] = useState<string>('ticker');
+  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
+
+  // Custom targets, overrides, and simulated email logs
+  const [customFairValues, setCustomFairValues] = useState<{ [ticker: string]: number }>({});
+  const [alerts, setAlerts] = useState<any[]>([]);
+  const [emailLogs, setEmailLogs] = useState<any[]>([]);
+  const [insiderAlerts, setInsiderAlerts] = useState<any[]>([]);
+  const [activeRightTab, setActiveRightTab] = useState<'HEALTH' | 'ALERTS' | 'INSIDER' | 'EMAILS'>('HEALTH');
+
+  // Alert Form states
+  const [alertTicker, setAlertTicker] = useState('');
+  const [alertPrice, setAlertPrice] = useState('');
+  const [alertCondition, setAlertCondition] = useState<'ABOVE' | 'BELOW'>('ABOVE');
+  const [fvOverrideTicker, setFvOverrideTicker] = useState('');
+  const [fvOverrideValue, setFvOverrideValue] = useState('');
+
+  // Column widths for resizable columns
+  const [columnWidths, setColumnWidths] = useState<{ [key: string]: number }>({
+    ticker: 120,
+    quantity: 90,
+    avgCost: 100,
+    price: 100,
+    expectedReturn: 130,
+    buySellSuggestion: 150,
+    pbRatio: 90,
+    industryPb: 90,
+    roce: 90,
+    roc: 90,
+    beta: 80,
+    peRatio: 80,
+    dividendYield: 90,
+    debtToEquity: 80,
+    profitMargin: 90,
+    unrealizedPl: 120,
+    currentValue: 120
+  });
+
+  // Copy functionality states
+  const [copiedAll, setCopiedAll] = useState(false);
+  const [copiedTicker, setCopiedTicker] = useState<string | null>(null);
+
+  // Email notifications state
+  const [emailAddress, setEmailAddress] = useState('');
+  const [emailAlertsEnabled, setEmailAlertsEnabled] = useState(false);
+  const [targetAlertsEnabled, setTargetAlertsEnabled] = useState(true);
+  const [technicalAlertsEnabled, setTechnicalAlertsEnabled] = useState(true);
 
   // Form State
   const [tickerInput, setTickerInput] = useState('');
@@ -230,6 +292,106 @@ export default function Dashboard() {
     loadPortfolios();
   };
 
+
+
+  const handleAddAlert = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!alertTicker || !alertPrice) return;
+    try {
+      setLoading(true);
+      const res = await fetch('/api/alerts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ticker: alertTicker.trim().toUpperCase(),
+          targetPrice: parseFloat(alertPrice),
+          condition: alertCondition
+        })
+      });
+      const json = await res.json();
+      if (json.success) {
+        setAlertTicker('');
+        setAlertPrice('');
+        fetchAlertsAndInsider();
+      } else {
+        alert(json.error || 'Failed to save alert');
+      }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDeleteAlert = async (id: string) => {
+    try {
+      setLoading(true);
+      const res = await fetch(`/api/alerts?id=${id}`, {
+        method: 'DELETE'
+      });
+      const json = await res.json();
+      if (json.success) {
+        fetchAlertsAndInsider();
+      }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSaveFairValue = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!fvOverrideTicker) return;
+    try {
+      setLoading(true);
+      const res = await fetch('/api/alerts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'FAIR_VALUE',
+          ticker: fvOverrideTicker.trim().toUpperCase(),
+          fairValue: fvOverrideValue ? parseFloat(fvOverrideValue) : null
+        })
+      });
+      const json = await res.json();
+      if (json.success) {
+        setFvOverrideTicker('');
+        setFvOverrideValue('');
+        fetchAlertsAndInsider();
+      }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleTriggerAlertCheck = async () => {
+    try {
+      setLoading(true);
+      const res = await fetch('/api/cron/check-alerts?runAll=true');
+      const data = await res.json();
+      if (data.success) {
+        alert(`Alert evaluation complete!\n\nTriggered: ${data.triggered.length > 0 ? data.triggered.join(', ') : 'None'}`);
+        fetchAlertsAndInsider();
+      }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const toggleSort = (field: string) => {
+    if (sortBy === field) {
+      setSortOrder(sortOrder === 'asc' ? 'desc' : 'asc');
+    } else {
+      setSortBy(field);
+      setSortOrder('asc');
+    }
+  };
+
   // Get active symbols across all portfolios
   const activeSymbols = useMemo(() => {
     const symbols = new Set<string>();
@@ -240,6 +402,111 @@ export default function Dashboard() {
     });
     return Array.from(symbols);
   }, [portfolios]);
+
+  const fetchAlertsAndInsider = async () => {
+    try {
+      const res = await fetch('/api/alerts');
+      const data = await res.json();
+      if (data.success) {
+        setAlerts(data.alerts || []);
+        setEmailLogs(data.emailLogs || []);
+        setCustomFairValues(data.fairValues || {});
+        if (data.emailSettings) {
+          setEmailAddress(data.emailSettings.email || '');
+          setEmailAlertsEnabled(!!data.emailSettings.emailAlertsEnabled);
+          setTargetAlertsEnabled(!!data.emailSettings.targetAlertsEnabled);
+          setTechnicalAlertsEnabled(!!data.emailSettings.technicalAlertsEnabled);
+        }
+      }
+
+      if (activeSymbols.length > 0) {
+        const insiderRes = await fetch(`/api/insider-deals?symbols=${activeSymbols.join(',')}`);
+        const insiderData = await insiderRes.json();
+        if (insiderData.success) {
+          setInsiderAlerts(insiderData.alerts || []);
+        }
+      }
+    } catch (err) {
+      console.error('Failed to load alerts/insider info', err);
+    }
+  };
+
+  const copyHoldingsToClipboard = () => {
+    const activeHoldings = sortedHoldings.filter((h) => h.quantity > 0);
+    if (activeHoldings.length === 0) return;
+    const header = "Ticker\tQuantity\tBuy Price\tCurrent Price\n";
+    const rows = activeHoldings.map((h) => 
+      `${h.ticker}\t${h.quantity}\t${h.avgCost.toFixed(2)}\t${h.currentPrice.toFixed(2)}`
+    ).join('\n');
+    navigator.clipboard.writeText(header + rows);
+    setCopiedAll(true);
+    setTimeout(() => setCopiedAll(false), 1500);
+  };
+
+  const copySingleHolding = (h: any) => {
+    const text = `${h.ticker} | Qty: ${h.quantity} | Buy Price: ₹${h.avgCost.toFixed(2)} | Current Price: ₹${h.currentPrice.toFixed(2)}`;
+    navigator.clipboard.writeText(text);
+    setCopiedTicker(h.ticker);
+    setTimeout(() => setCopiedTicker(null), 1500);
+  };
+
+  const handleResizeStart = (colKey: string, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.pageX;
+    const startWidth = columnWidths[colKey] || 100;
+
+    const handleMouseMove = (moveEvent: MouseEvent) => {
+      const deltaX = moveEvent.pageX - startX;
+      setColumnWidths((prev) => ({
+        ...prev,
+        [colKey]: Math.max(50, startWidth + deltaX)
+      }));
+    };
+
+    const handleMouseUp = () => {
+      document.removeEventListener('mousemove', handleMouseMove);
+      document.removeEventListener('mouseup', handleMouseUp);
+    };
+
+    document.addEventListener('mousemove', handleMouseMove);
+    document.addEventListener('mouseup', handleMouseUp);
+  };
+
+  const handleSaveEmailSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/alerts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'EMAIL_SETTINGS',
+          email: emailAddress,
+          emailAlertsEnabled,
+          targetAlertsEnabled,
+          technicalAlertsEnabled
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        fetchAlertsAndInsider();
+      } else {
+        setError(data.error || 'Failed to save email settings');
+      }
+    } catch (err: any) {
+      setError(err.message || 'Error saving email settings');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (currentUser) {
+      fetchAlertsAndInsider();
+    }
+  }, [currentUser, activeSymbols.length]);
 
   // Fetch live quotes from stock api
   const fetchStockData = async (symbolsToFetch: string[]) => {
@@ -612,6 +879,60 @@ export default function Dashboard() {
         const unrealizedReturn = totalCost > 0 ? (unrealizedPl / totalCost) * 100 : 0;
         const realizedPl = metrics.totalSoldIncome - metrics.totalSoldCost;
 
+        // Custom Score Calculations (Weighted Normalized Quant-Heuristic)
+        const roce = quote.roce || 12;
+        const roc = quote.roc || 10;
+        const growth = quote.revenueGrowth || quote.earningsGrowth || 12;
+        
+        // Momentum (Relative Strength): use regular market price distance from 50 DMA
+        const fiftyDma = quote.fiftyDayAverage || currentPrice;
+        const rawRs = fiftyDma > 0 ? ((currentPrice - fiftyDma) / fiftyDma) * 100 : 0;
+        
+        // Normalize values to 0-100 scale
+        const roceNorm = Math.min(100, Math.max(0, roce * 4));
+        const rocNorm = Math.min(100, Math.max(0, roc * 4.5));
+        const growthNorm = Math.min(100, Math.max(0, growth * 4));
+        const rsNorm = Math.min(100, Math.max(0, (rawRs + 20) * 2.5)); // scales -20% to +20% momentum range
+        
+        const pbVal = quote.pbRatio || 2.5;
+        const indPb = quote.industryPb || 2.5;
+        const valPenaltyNorm = pbVal > indPb ? Math.min(100, Math.max(0, ((pbVal / indPb) - 1) * 50)) : 0;
+        
+        const expectedReturnScore = Math.max(0, Math.min(100, Math.round(
+          0.35 * roceNorm + 
+          0.25 * rocNorm + 
+          0.20 * growthNorm + 
+          0.20 * rsNorm - 
+          0.10 * valPenaltyNorm
+        )));
+
+        // Fair Value: Earnings/Valuation multiple hybrid + growth adjustment
+        const pe = quote.peRatio || null;
+        const sector = quote.sector || '';
+        const industryPe = sector.toLowerCase().includes('tech') ? 35 : sector.toLowerCase().includes('consumer') ? 28 : sector.toLowerCase().includes('health') ? 25 : 20;
+        
+        let valuationRatio = 1.0;
+        if (pe && pe > 0) {
+          valuationRatio = industryPe / pe;
+        } else if (pbVal && indPb) {
+          valuationRatio = indPb / pbVal;
+        }
+        
+        // Bound the valuation multiplier to prevent unrealistic spikes (0.4x to 2.5x)
+        const boundedValuationRatio = Math.min(2.5, Math.max(0.4, valuationRatio));
+        const growthFactor = 1 + (Math.min(50, Math.max(-20, growth)) / 100);
+        
+        const customFv = customFairValues[ticker];
+        const formulaFv = currentPrice * boundedValuationRatio * growthFactor;
+        const fairValue = customFv !== undefined ? customFv : parseFloat(formulaFv.toFixed(2));
+        const marginOfSafety = fairValue > 0 ? ((fairValue - currentPrice) / fairValue) * 100 : 0;
+
+        let action = 'HOLD';
+        if (marginOfSafety > 20) action = 'STRONG BUY';
+        else if (marginOfSafety > 10) action = 'ACCUMULATE';
+        else if (marginOfSafety < -20) action = 'STRONG SELL';
+        else if (marginOfSafety < -10) action = 'REDUCE';
+
         return {
           ticker,
           quantity: metrics.qty,
@@ -622,17 +943,56 @@ export default function Dashboard() {
           unrealizedPl,
           unrealizedReturn,
           realizedPl,
-          quote
+          quote,
+          expectedReturnScore,
+          fairValue,
+          marginOfSafety,
+          action
         };
       })
       .filter((h) => h.quantity > 0 || h.realizedPl !== 0);
-  }, [portfolios, selectedPortfolio, stockData, isMaster]);
+  }, [portfolios, selectedPortfolio, stockData, isMaster, customFairValues]);
+
+  // Sorted Holdings
+  const sortedHoldings = useMemo(() => {
+    const holdings = portfolioHoldings.filter((h) => h.quantity > 0);
+    if (!sortBy) return holdings;
+
+    return holdings.sort((a, b) => {
+      let valA: any = null;
+      let valB: any = null;
+
+      if (sortBy === 'ticker') { valA = a.ticker; valB = b.ticker; }
+      else if (sortBy === 'quantity') { valA = a.quantity; valB = b.quantity; }
+      else if (sortBy === 'avgCost') { valA = a.avgCost; valB = b.avgCost; }
+      else if (sortBy === 'price') { valA = a.currentPrice; valB = b.currentPrice; }
+      else if (sortBy === 'unrealizedPl') { valA = a.unrealizedPl; valB = b.unrealizedPl; }
+      else if (sortBy === 'currentValue') { valA = a.currentValue; valB = b.currentValue; }
+      else if (sortBy === 'expectedReturn') { valA = a.expectedReturnScore; valB = b.expectedReturnScore; }
+      else if (sortBy === 'buySellSuggestion') { valA = a.marginOfSafety; valB = b.marginOfSafety; }
+      else {
+        const key = sortBy as keyof typeof a.quote;
+        valA = a.quote[key] !== undefined && a.quote[key] !== null ? a.quote[key] : -999999;
+        valB = b.quote[key] !== undefined && b.quote[key] !== null ? b.quote[key] : -999999;
+      }
+
+      if (valA === null || valA === undefined) return 1;
+      if (valB === null || valB === undefined) return -1;
+
+      if (typeof valA === 'string') {
+        return sortOrder === 'asc' ? valA.localeCompare(valB) : valB.localeCompare(valA);
+      } else {
+        return sortOrder === 'asc' ? valA - valB : valB - valA;
+      }
+    });
+  }, [portfolioHoldings, sortBy, sortOrder]);
 
   // Aggregate Portfolio Totals
   const totals = useMemo(() => {
     let totalCost = 0;
     let currentValue = 0;
     let totalRealized = 0;
+    let todayProfit = 0;
     let weightedBetaSum = 0;
     let betaWeightDenominator = 0;
 
@@ -640,6 +1000,7 @@ export default function Dashboard() {
       totalCost += h.totalCost;
       currentValue += h.currentValue;
       totalRealized += h.realizedPl;
+      todayProfit += h.quantity * (h.quote.change || 0);
 
       if (h.quantity > 0 && h.quote.beta !== undefined && h.quote.beta !== null) {
         weightedBetaSum += h.currentValue * h.quote.beta;
@@ -650,6 +1011,8 @@ export default function Dashboard() {
     const totalUnrealized = currentValue - totalCost;
     const unrealizedReturn = totalCost > 0 ? (totalUnrealized / totalCost) * 100 : 0;
     const portfolioBeta = betaWeightDenominator > 0 ? (weightedBetaSum / betaWeightDenominator) : null;
+    const prevValue = currentValue - todayProfit;
+    const todayReturn = prevValue > 0 ? (todayProfit / prevValue) * 100 : 0;
 
     return {
       totalCost,
@@ -658,7 +1021,9 @@ export default function Dashboard() {
       unrealizedReturn,
       totalRealized,
       totalCombinedPl: totalUnrealized + totalRealized,
-      portfolioBeta
+      portfolioBeta,
+      todayProfit,
+      todayReturn
     };
   }, [portfolioHoldings]);
 
@@ -705,9 +1070,54 @@ export default function Dashboard() {
     };
   }, [portfolioHoldings, totals.currentValue]);
 
+  // Portfolio Health Score
+  const healthScoreDetails = useMemo(() => {
+    if (portfolioHoldings.length === 0) {
+      return { score: 0, roce: 0, valuation: 0, diversification: 0, momentum: 0 };
+    }
+    const totalVal = totals.currentValue || 1;
+
+    // 1. ROCE Quality (weighted average ROCE scaled)
+    const weightedRoceSum = portfolioHoldings.reduce((sum, h) => sum + (h.quote.roce || 12) * h.currentValue, 0);
+    const avgRoce = weightedRoceSum / totalVal;
+    const roceQuality = Math.round(Math.min(100, Math.max(20, avgRoce * 4.5)));
+
+    // 2. Valuation Score (average pb vs industry pb)
+    const weightedValSum = portfolioHoldings.reduce((sum, h) => {
+      const ratio = h.quote.pbRatio && h.quote.industryPb ? (h.quote.industryPb / h.quote.pbRatio) : 1.0;
+      return sum + Math.min(2.0, ratio) * h.currentValue;
+    }, 0);
+    const avgValRatio = weightedValSum / totalVal;
+    const valuationScore = Math.round(Math.min(100, Math.max(20, avgValRatio * 50)));
+
+    // 3. Diversification Score (sector count & weights)
+    const numSectors = allocations.sectors.length;
+    const maxSectorWeight = allocations.sectors.length > 0 ? allocations.sectors[0].percentage : 100;
+    const diversificationScore = Math.round(Math.min(100, Math.max(10, (numSectors * 15) + (100 - maxSectorWeight))));
+
+    // 4. Momentum Score (average price performance)
+    const weightedMomentum = portfolioHoldings.reduce((sum, h) => sum + (h.quote.changePercent || 0) * h.currentValue, 0) / totalVal;
+    const momentumScore = Math.round(Math.min(100, Math.max(10, 50 + weightedMomentum * 10)));
+
+    const score = Math.round((roceQuality + valuationScore + diversificationScore + momentumScore) / 4);
+
+    return {
+      score,
+      roce: roceQuality,
+      valuation: valuationScore,
+      diversification: diversificationScore,
+      momentum: momentumScore
+    };
+  }, [portfolioHoldings, totals.currentValue, allocations.sectors]);
+
   // Volume & price anomalies alert generation
   const activeAlerts = useMemo(() => {
-    const alerts: Array<{ symbol: string; type: string; desc: string }> = [];
+    const alerts: Array<{ symbol: string; type: string; desc: string; date: string }> = [];
+    const currentDateStr = new Date().toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric'
+    });
 
     portfolioHoldings.forEach((h) => {
       if (h.quantity === 0) return;
@@ -717,7 +1127,8 @@ export default function Dashboard() {
         alerts.push({
           symbol: h.ticker,
           type: 'PRICE_VOLATILITY',
-          desc: `Intraday swing of ${quote.changePercent.toFixed(2)}% (Current Price: ₹${quote.price})`
+          desc: `Intraday swing of ${quote.changePercent.toFixed(2)}% (Current Price: ₹${quote.price})`,
+          date: currentDateStr
         });
       }
 
@@ -726,7 +1137,8 @@ export default function Dashboard() {
         alerts.push({
           symbol: h.ticker,
           type: 'VOLUME_SPIKE',
-          desc: `Trading volume is ${multiplier}x normal average volume (${quote.volume.toLocaleString('en-IN')} shares)`
+          desc: `Trading volume is ${multiplier}x normal average volume (${quote.volume.toLocaleString('en-IN')} shares)`,
+          date: currentDateStr
         });
       }
 
@@ -734,7 +1146,8 @@ export default function Dashboard() {
         alerts.push({
           symbol: h.ticker,
           type: 'VOLUME_DECLINE',
-          desc: `Extremely thin volume detected relative to average levels (${quote.volume.toLocaleString('en-IN')} shares)`
+          desc: `Extremely thin volume detected relative to average levels (${quote.volume.toLocaleString('en-IN')} shares)`,
+          date: currentDateStr
         });
       }
 
@@ -742,7 +1155,8 @@ export default function Dashboard() {
         alerts.push({
           symbol: h.ticker,
           type: 'HIGH_52W',
-          desc: `Trading near 52-week High of ₹${quote.fiftyTwoWeekHigh} (Current: ₹${quote.price})`
+          desc: `Trading near 52-week High of ₹${quote.fiftyTwoWeekHigh} (Current: ₹${quote.price})`,
+          date: currentDateStr
         });
       }
 
@@ -750,7 +1164,8 @@ export default function Dashboard() {
         alerts.push({
           symbol: h.ticker,
           type: 'LOW_52W',
-          desc: `Trading near 52-week Low of ₹${quote.fiftyTwoWeekLow} (Current: ₹${quote.price})`
+          desc: `Trading near 52-week Low of ₹${quote.fiftyTwoWeekLow} (Current: ₹${quote.price})`,
+          date: currentDateStr
         });
       }
     });
@@ -1018,11 +1433,22 @@ export default function Dashboard() {
       )}
 
       {/* CORE HERO P&L CARDS */}
-      <section className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-8">
+      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 mb-8">
         <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4">
           <div className="text-[var(--text-muted)] text-xs font-mono">TOTAL VALUE</div>
           <div className="text-2xl font-bold mt-1 tracking-tight">₹{totals.currentValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</div>
           <div className="text-xs text-[var(--text-muted)] mt-2 font-mono">Cost Basis: ₹{totals.totalCost.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</div>
+        </div>
+
+        <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4">
+          <div className="text-[var(--text-muted)] text-xs font-mono">TODAY'S PROFIT</div>
+          <div className={`text-2xl font-bold mt-1 tracking-tight flex items-center gap-1 ${totals.todayProfit >= 0 ? 'text-green-500' : 'text-red-500'}`}>
+            {totals.todayProfit >= 0 ? '+' : ''}
+            ₹{totals.todayProfit.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+          </div>
+          <div className={`text-xs mt-2 font-semibold ${totals.todayReturn >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+            {totals.todayReturn >= 0 ? '+' : ''}{totals.todayReturn.toFixed(2)}%
+          </div>
         </div>
 
         <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4">
@@ -1132,7 +1558,15 @@ export default function Dashboard() {
               </div>
 
               {/* Dynamic metric config toggle */}
-              <div className="relative">
+              <div className="flex items-center gap-2 relative">
+                <button
+                  onClick={copyHoldingsToClipboard}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 border border-[var(--border)] hover:border-[var(--foreground)] text-xs font-mono cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  {copiedAll ? 'Copied!' : 'Copy All'}
+                </button>
+
                 <button
                   onClick={() => setShowMetricConfig(!showMetricConfig)}
                   className="flex items-center gap-1.5 px-2.5 py-1.5 border border-[var(--border)] hover:border-[var(--foreground)] text-xs font-mono cursor-pointer"
@@ -1163,35 +1597,246 @@ export default function Dashboard() {
             </div>
 
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs border-collapse min-w-[900px]">
+              <table className="w-full text-left text-xs border-collapse min-w-[900px]" style={{ tableLayout: 'fixed' }}>
                 <thead>
-                  <tr className="border-b border-[var(--border)] text-[var(--text-muted)] font-mono uppercase">
-                    <th className="py-3 pr-4 font-semibold">TICKER</th>
-                    <th className="py-3 px-4 font-semibold text-right">QUANTITY</th>
-                    <th className="py-3 px-4 font-semibold text-right">AVG COST</th>
-                    <th className="py-3 px-4 font-semibold text-right">PRICE</th>
-                    {visibleMetrics.includes('pbRatio') && <th className="py-3 px-4 font-semibold text-right">P/B RATIO</th>}
-                    {visibleMetrics.includes('industryPb') && <th className="py-3 px-4 font-semibold text-right">IND P/B</th>}
-                    {visibleMetrics.includes('roce') && <th className="py-3 px-4 font-semibold text-right">ROCE (%)</th>}
-                    {visibleMetrics.includes('roc') && <th className="py-3 px-4 font-semibold text-right">ROC (%)</th>}
-                    {visibleMetrics.includes('beta') && <th className="py-3 px-4 font-semibold text-right">BETA</th>}
-                    {visibleMetrics.includes('peRatio') && <th className="py-3 px-4 font-semibold text-right">P/E</th>}
-                    {visibleMetrics.includes('dividendYield') && <th className="py-3 px-4 font-semibold text-right">DIV YIELD</th>}
-                    {visibleMetrics.includes('debtToEquity') && <th className="py-3 px-4 font-semibold text-right">D/E</th>}
-                    {visibleMetrics.includes('profitMargin') && <th className="py-3 px-4 font-semibold text-right">MARGIN</th>}
-                    <th className="py-3 px-4 font-semibold text-right">UNREALIZED P&L</th>
-                    <th className="py-3 pl-4 font-semibold text-right">MARKET VALUE</th>
+                  <tr className="border-b border-[var(--border)] text-[var(--text-muted)] font-mono uppercase select-none">
+                    <th 
+                      onClick={() => toggleSort('ticker')} 
+                      className="py-3 pr-4 font-semibold cursor-pointer hover:text-white relative group"
+                      style={{ width: columnWidths.ticker }}
+                    >
+                      <span className="flex items-center gap-1">TICKER {sortBy === 'ticker' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                      <div 
+                        onMouseDown={(e) => handleResizeStart('ticker', e)}
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                      />
+                    </th>
+                    <th 
+                      onClick={() => toggleSort('quantity')} 
+                      className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                      style={{ width: columnWidths.quantity }}
+                    >
+                      <span className="flex items-center justify-end gap-1">QUANTITY {sortBy === 'quantity' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                      <div 
+                        onMouseDown={(e) => handleResizeStart('quantity', e)}
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                      />
+                    </th>
+                    <th 
+                      onClick={() => toggleSort('avgCost')} 
+                      className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                      style={{ width: columnWidths.avgCost }}
+                    >
+                      <span className="flex items-center justify-end gap-1">AVG COST {sortBy === 'avgCost' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                      <div 
+                        onMouseDown={(e) => handleResizeStart('avgCost', e)}
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                      />
+                    </th>
+                    <th 
+                      onClick={() => toggleSort('price')} 
+                      className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                      style={{ width: columnWidths.price }}
+                    >
+                      <span className="flex items-center justify-end gap-1">PRICE {sortBy === 'price' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                      <div 
+                        onMouseDown={(e) => handleResizeStart('price', e)}
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                      />
+                    </th>
+                    {visibleMetrics.includes('expectedReturn') && (
+                      <th 
+                        onClick={() => toggleSort('expectedReturn')} 
+                        className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                        style={{ width: columnWidths.expectedReturn }}
+                      >
+                        <span className="flex items-center justify-end gap-1">EXPECTED RETURN {sortBy === 'expectedReturn' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                        <div 
+                          onMouseDown={(e) => handleResizeStart('expectedReturn', e)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                        />
+                      </th>
+                    )}
+                    {visibleMetrics.includes('buySellSuggestion') && (
+                      <th 
+                        onClick={() => toggleSort('buySellSuggestion')} 
+                        className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                        style={{ width: columnWidths.buySellSuggestion }}
+                      >
+                        <span className="flex items-center justify-end gap-1">VALUATION / ACTION {sortBy === 'buySellSuggestion' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                        <div 
+                          onMouseDown={(e) => handleResizeStart('buySellSuggestion', e)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                        />
+                      </th>
+                    )}
+                    {visibleMetrics.includes('pbRatio') && (
+                      <th 
+                        onClick={() => toggleSort('pbRatio')} 
+                        className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                        style={{ width: columnWidths.pbRatio }}
+                      >
+                        <span className="flex items-center justify-end gap-1">P/B RATIO {sortBy === 'pbRatio' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                        <div 
+                          onMouseDown={(e) => handleResizeStart('pbRatio', e)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                        />
+                      </th>
+                    )}
+                    {visibleMetrics.includes('industryPb') && (
+                      <th 
+                        onClick={() => toggleSort('industryPb')} 
+                        className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                        style={{ width: columnWidths.industryPb }}
+                      >
+                        <span className="flex items-center justify-end gap-1">IND P/B {sortBy === 'industryPb' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                        <div 
+                          onMouseDown={(e) => handleResizeStart('industryPb', e)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                        />
+                      </th>
+                    )}
+                    {visibleMetrics.includes('roce') && (
+                      <th 
+                        onClick={() => toggleSort('roce')} 
+                        className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                        style={{ width: columnWidths.roce }}
+                      >
+                        <span className="flex items-center justify-end gap-1">ROCE (%) {sortBy === 'roce' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                        <div 
+                          onMouseDown={(e) => handleResizeStart('roce', e)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                        />
+                      </th>
+                    )}
+                    {visibleMetrics.includes('roc') && (
+                      <th 
+                        onClick={() => toggleSort('roc')} 
+                        className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                        style={{ width: columnWidths.roc }}
+                      >
+                        <span className="flex items-center justify-end gap-1">ROC (%) {sortBy === 'roc' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                        <div 
+                          onMouseDown={(e) => handleResizeStart('roc', e)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                        />
+                      </th>
+                    )}
+                    {visibleMetrics.includes('beta') && (
+                      <th 
+                        onClick={() => toggleSort('beta')} 
+                        className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                        style={{ width: columnWidths.beta }}
+                      >
+                        <span className="flex items-center justify-end gap-1">BETA {sortBy === 'beta' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                        <div 
+                          onMouseDown={(e) => handleResizeStart('beta', e)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                        />
+                      </th>
+                    )}
+                    {visibleMetrics.includes('peRatio') && (
+                      <th 
+                        onClick={() => toggleSort('peRatio')} 
+                        className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                        style={{ width: columnWidths.peRatio }}
+                      >
+                        <span className="flex items-center justify-end gap-1">P/E {sortBy === 'peRatio' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                        <div 
+                          onMouseDown={(e) => handleResizeStart('peRatio', e)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                        />
+                      </th>
+                    )}
+                    {visibleMetrics.includes('dividendYield') && (
+                      <th 
+                        onClick={() => toggleSort('dividendYield')} 
+                        className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                        style={{ width: columnWidths.dividendYield }}
+                      >
+                        <span className="flex items-center justify-end gap-1">DIV YIELD {sortBy === 'dividendYield' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                        <div 
+                          onMouseDown={(e) => handleResizeStart('dividendYield', e)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                        />
+                      </th>
+                    )}
+                    {visibleMetrics.includes('debtToEquity') && (
+                      <th 
+                        onClick={() => toggleSort('debtToEquity')} 
+                        className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                        style={{ width: columnWidths.debtToEquity }}
+                      >
+                        <span className="flex items-center justify-end gap-1">D/E {sortBy === 'debtToEquity' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                        <div 
+                          onMouseDown={(e) => handleResizeStart('debtToEquity', e)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                        />
+                      </th>
+                    )}
+                    {visibleMetrics.includes('profitMargin') && (
+                      <th 
+                        onClick={() => toggleSort('profitMargin')} 
+                        className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                        style={{ width: columnWidths.profitMargin }}
+                      >
+                        <span className="flex items-center justify-end gap-1">MARGIN {sortBy === 'profitMargin' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                        <div 
+                          onMouseDown={(e) => handleResizeStart('profitMargin', e)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                        />
+                      </th>
+                    )}
+                    <th 
+                      onClick={() => toggleSort('unrealizedPl')} 
+                      className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                      style={{ width: columnWidths.unrealizedPl }}
+                    >
+                      <span className="flex items-center justify-end gap-1">UNREALIZED P&L {sortBy === 'unrealizedPl' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                      <div 
+                        onMouseDown={(e) => handleResizeStart('unrealizedPl', e)}
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                      />
+                    </th>
+                    <th 
+                      onClick={() => toggleSort('currentValue')} 
+                      className="py-3 pl-4 font-semibold text-right cursor-pointer hover:text-white relative group"
+                      style={{ width: columnWidths.currentValue }}
+                    >
+                      <span className="flex items-center justify-end gap-1">MARKET VALUE {sortBy === 'currentValue' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                      <div 
+                        onMouseDown={(e) => handleResizeStart('currentValue', e)}
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
+                      />
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border)]">
-                  {portfolioHoldings.length === 0 ? (
+                  {sortedHoldings.length === 0 ? (
                     <tr>
-                      <td colSpan={20} className="py-8 text-center text-[var(--text-muted)] font-mono">
+                      <td colSpan={30} className="py-8 text-center text-[var(--text-muted)] font-mono">
                         No transactions registered yet. Log shares below or sync offline sheets.
                       </td>
                     </tr>
                   ) : (
-                    portfolioHoldings.map((h) => {
+                    sortedHoldings.map((h) => {
                       const isUp = h.unrealizedPl >= 0;
                       return (
                         <tr
@@ -1201,9 +1846,23 @@ export default function Dashboard() {
                           }}
                           className={`hover:opacity-90 transition-colors cursor-pointer group ${chartTicker === h.ticker ? 'bg-[var(--border)]/10 font-bold' : ''}`}
                         >
-                          <td className="py-3 pr-4 font-bold border-r border-[var(--border)]/50">
-                            <span className="group-hover:underline">{h.ticker}</span>
-                            <div className="text-[10px] text-[var(--text-muted)] font-normal truncate max-w-[120px]">{h.quote.name || 'Stock'}</div>
+                          <td className="py-3 pr-4 font-bold border-r border-[var(--border)]/50 relative group/cell">
+                            <div className="flex items-center justify-between gap-1.5 w-full">
+                              <div className="truncate">
+                                <span className="group-hover:underline">{h.ticker}</span>
+                                <div className="text-[10px] text-[var(--text-muted)] font-normal truncate max-w-[120px]">{h.quote.name || 'Stock'}</div>
+                              </div>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  copySingleHolding(h);
+                                }}
+                                className="opacity-0 group-hover/cell:opacity-100 p-1 hover:text-white text-[var(--text-muted)] transition-opacity cursor-pointer flex-shrink-0"
+                                title="Copy details"
+                              >
+                                {copiedTicker === h.ticker ? <Check className="w-3.5 h-3.5 text-green-500" /> : <Copy className="w-3.5 h-3.5" />}
+                              </button>
+                            </div>
                           </td>
                           <td className="py-3 px-4 text-right font-mono">{h.quantity}</td>
                           <td className="py-3 px-4 text-right font-mono">₹{h.avgCost.toFixed(2)}</td>
@@ -1217,6 +1876,28 @@ export default function Dashboard() {
                           </td>
                           
                           {/* Dynamic Metric Columns */}
+                          {visibleMetrics.includes('expectedReturn') && (
+                            <td className="py-3 px-4 text-right font-mono font-semibold">
+                              <span className={`px-2 py-0.5 border text-[11px] font-bold ${h.expectedReturnScore >= 75 ? 'border-green-800 text-green-500 bg-green-950/20' : h.expectedReturnScore >= 50 ? 'border-amber-800 text-amber-500 bg-amber-950/20' : 'border-red-800 text-red-500 bg-red-950/20'}`}>
+                                {h.expectedReturnScore}/100
+                              </span>
+                            </td>
+                          )}
+                          {visibleMetrics.includes('buySellSuggestion') && (
+                            <td className="py-3 px-4 text-right font-mono text-[11px]">
+                              <div className="font-semibold text-white">FV: ₹{h.fairValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</div>
+                              <div className="text-[9px] text-[var(--text-muted)]">MoS: {h.marginOfSafety.toFixed(1)}%</div>
+                              <span className={`inline-block text-[8px] font-bold px-1.5 py-0.25 mt-1 border ${
+                                h.action === 'STRONG BUY' ? 'border-emerald-500 bg-emerald-950/30 text-emerald-400 font-extrabold' : 
+                                h.action === 'ACCUMULATE' ? 'border-green-800 bg-green-950/20 text-green-500' : 
+                                h.action === 'STRONG SELL' ? 'border-rose-500 bg-rose-950/30 text-rose-400 font-extrabold' : 
+                                h.action === 'REDUCE' ? 'border-red-800 bg-red-950/20 text-red-500' : 
+                                'border-neutral-700 bg-neutral-900/50 text-neutral-400'
+                              }`}>
+                                {h.action}
+                              </span>
+                            </td>
+                          )}
                           {visibleMetrics.includes('pbRatio') && (
                             <td className="py-3 px-4 text-right font-mono text-[var(--text-muted)]">
                               {h.quote.pbRatio !== null && h.quote.pbRatio !== undefined ? h.quote.pbRatio.toFixed(2) : '-'}
@@ -1540,61 +2221,389 @@ export default function Dashboard() {
             </form>
           </div>
 
-          {/* ASSET ALLOCATIONS PANEL */}
+          {/* TABBED ADDITIONAL METRICS & ENGINE CONTROL PANEL */}
           <div className="border border-[var(--border)] bg-[var(--card-bg)] p-6">
-            <h2 className="text-sm font-bold tracking-tight uppercase font-mono mb-6 border-b border-[var(--border)] pb-2">PORTFOLIO DIVERSIFICATION</h2>
-            
-            {/* Market Cap Size Breakdown */}
-            <div className="mb-6">
-              <div className="text-[10px] text-[var(--text-muted)] font-bold font-mono tracking-wider mb-3">INR MARKET CAP ALLOCATIONS</div>
-              <div className="flex h-4 border border-[var(--border)] overflow-hidden font-mono text-[9px] font-bold text-center">
-                {allocations.large > 0 && (
-                  <div style={{ width: `${allocations.large}%` }} className="bg-[var(--foreground)] text-[var(--background)] flex items-center justify-center truncate">
-                    LARGE ({allocations.large.toFixed(0)}%)
-                  </div>
-                )}
-                {allocations.mid > 0 && (
-                  <div style={{ width: `${allocations.mid}%` }} className="bg-neutral-500 text-white flex items-center justify-center truncate">
-                    MID ({allocations.mid.toFixed(0)}%)
-                  </div>
-                )}
-                {allocations.small > 0 && (
-                  <div style={{ width: `${allocations.small}%` }} className="bg-neutral-800 text-neutral-400 flex items-center justify-center truncate">
-                    SMALL ({allocations.small.toFixed(0)}%)
-                  </div>
-                )}
-                {allocations.large === 0 && allocations.mid === 0 && allocations.small === 0 && (
-                  <div className="w-full bg-neutral-950 text-neutral-700 flex items-center justify-center">NO DATA</div>
-                )}
-              </div>
-              <div className="grid grid-cols-3 text-[10px] text-[var(--text-muted)] mt-2 font-mono">
-                <div>Large Cap: &gt; ₹20k Cr</div>
-                <div className="text-center">Mid: ₹5k - ₹20k Cr</div>
-                <div className="text-right">Small: &lt; ₹5k Cr</div>
-              </div>
+            {/* Tabs selector */}
+            <div className="flex border border-[var(--border)] bg-black text-xs font-mono mb-6">
+              <button
+                onClick={() => setActiveRightTab('HEALTH')}
+                className={`flex-1 py-2 text-center transition-colors font-bold ${activeRightTab === 'HEALTH' ? 'bg-white text-black font-bold' : 'text-neutral-500 hover:text-white'}`}
+              >
+                HEALTH
+              </button>
+              <button
+                onClick={() => setActiveRightTab('ALERTS')}
+                className={`flex-1 py-2 text-center transition-colors font-bold ${activeRightTab === 'ALERTS' ? 'bg-white text-black font-bold' : 'text-neutral-500 hover:text-white'}`}
+              >
+                ALERTS
+              </button>
+              <button
+                onClick={() => setActiveRightTab('INSIDER')}
+                className={`flex-1 py-2 text-center transition-colors font-bold ${activeRightTab === 'INSIDER' ? 'bg-white text-black font-bold' : 'text-neutral-500 hover:text-white'}`}
+              >
+                INSIDER
+              </button>
+              <button
+                onClick={() => setActiveRightTab('EMAILS')}
+                className={`flex-1 py-2 text-center transition-colors font-bold ${activeRightTab === 'EMAILS' ? 'bg-white text-black font-bold' : 'text-neutral-500 hover:text-white'}`}
+              >
+                MAILS
+              </button>
             </div>
 
-            {/* Sector Diversification list */}
-            <div>
-              <div className="text-[10px] text-[var(--text-muted)] font-bold font-mono tracking-wider mb-3">SECTOR WEIGHTS</div>
-              <div className="flex flex-col gap-2.5 max-h-60 overflow-y-auto">
-                {allocations.sectors.length === 0 ? (
-                  <div className="text-xs text-[var(--text-muted)] font-mono">No sector holdings identified.</div>
-                ) : (
-                  allocations.sectors.map((s) => (
-                    <div key={s.name} className="text-xs font-mono">
-                      <div className="flex justify-between items-center mb-1">
-                        <span className="text-[var(--text-muted)] font-bold">{s.name}</span>
-                        <span className="text-[var(--text-muted)] font-semibold">{s.percentage.toFixed(1)}%</span>
-                      </div>
-                      <div className="w-full bg-neutral-900 h-1">
-                        <div style={{ width: `${s.percentage}%` }} className="bg-[var(--foreground)] h-full" />
+            {/* TAB CONTENT: HEALTH */}
+            {activeRightTab === 'HEALTH' && (
+              <div className="flex flex-col gap-6">
+                <div>
+                  <h3 className="text-sm font-bold tracking-tight uppercase font-mono mb-4 border-b border-[var(--border)] pb-2 flex items-center gap-1.5">
+                    <Activity className="w-4 h-4 text-green-500" />
+                    Portfolio Health Score
+                  </h3>
+                  
+                  {/* Big score representation */}
+                  <div className="flex items-center gap-4 border border-[var(--border)] p-4 bg-neutral-900/20 mb-4">
+                    <div className="text-3xl font-black font-mono bg-white text-black px-3 py-1">
+                      {healthScoreDetails.score}
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-[var(--text-muted)] font-bold uppercase">PORTFOLIO HEALTH STATUS</div>
+                      <div className="text-xs font-bold font-mono">
+                        {healthScoreDetails.score >= 80 ? 'EXCELLENT' : healthScoreDetails.score >= 60 ? 'HEALTHY' : 'NEEDS ADJUSTMENT'}
                       </div>
                     </div>
-                  ))
-                )}
+                  </div>
+
+                  {/* Components */}
+                  <div className="flex flex-col gap-3 text-xs font-mono">
+                    <div className="flex justify-between items-center">
+                      <span className="text-[var(--text-muted)]">ROCE Quality</span>
+                      <span className="font-bold">{healthScoreDetails.roce}/100</span>
+                    </div>
+                    <div className="w-full bg-neutral-900 h-1">
+                      <div style={{ width: `${healthScoreDetails.roce}%` }} className="bg-[var(--foreground)] h-full" />
+                    </div>
+
+                    <div className="flex justify-between items-center">
+                      <span className="text-[var(--text-muted)]">Valuation Score</span>
+                      <span className="font-bold">{healthScoreDetails.valuation}/100</span>
+                    </div>
+                    <div className="w-full bg-neutral-900 h-1">
+                      <div style={{ width: `${healthScoreDetails.valuation}%` }} className="bg-[var(--foreground)] h-full" />
+                    </div>
+
+                    <div className="flex justify-between items-center">
+                      <span className="text-[var(--text-muted)]">Diversification Score</span>
+                      <span className="font-bold">{healthScoreDetails.diversification}/100</span>
+                    </div>
+                    <div className="w-full bg-neutral-900 h-1">
+                      <div style={{ width: `${healthScoreDetails.diversification}%` }} className="bg-[var(--foreground)] h-full" />
+                    </div>
+
+                    <div className="flex justify-between items-center">
+                      <span className="text-[var(--text-muted)]">Momentum Score</span>
+                      <span className="font-bold">{healthScoreDetails.momentum}/100</span>
+                    </div>
+                    <div className="w-full bg-neutral-900 h-1">
+                      <div style={{ width: `${healthScoreDetails.momentum}%` }} className="bg-[var(--foreground)] h-full" />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Market Cap Size Breakdown */}
+                <div className="border-t border-[var(--border)] pt-4">
+                  <div className="text-[10px] text-[var(--text-muted)] font-bold font-mono tracking-wider mb-3">INR MARKET CAP ALLOCATIONS</div>
+                  <div className="flex h-4 border border-[var(--border)] overflow-hidden font-mono text-[9px] font-bold text-center">
+                    {allocations.large > 0 && (
+                      <div style={{ width: `${allocations.large}%` }} className="bg-[var(--foreground)] text-[var(--background)] flex items-center justify-center truncate">
+                        LARGE ({allocations.large.toFixed(0)}%)
+                      </div>
+                    )}
+                    {allocations.mid > 0 && (
+                      <div style={{ width: `${allocations.mid}%` }} className="bg-neutral-500 text-white flex items-center justify-center truncate">
+                        MID ({allocations.mid.toFixed(0)}%)
+                      </div>
+                    )}
+                    {allocations.small > 0 && (
+                      <div style={{ width: `${allocations.small}%` }} className="bg-neutral-800 text-neutral-400 flex items-center justify-center truncate">
+                        SMALL ({allocations.small.toFixed(0)}%)
+                      </div>
+                    )}
+                    {allocations.large === 0 && allocations.mid === 0 && allocations.small === 0 && (
+                      <div className="w-full bg-neutral-950 text-neutral-700 flex items-center justify-center">NO DATA</div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Sector Diversification list */}
+                <div className="border-t border-[var(--border)] pt-4">
+                  <div className="text-[10px] text-[var(--text-muted)] font-bold font-mono tracking-wider mb-3">SECTOR WEIGHTS</div>
+                  <div className="flex flex-col gap-2.5 max-h-60 overflow-y-auto">
+                    {allocations.sectors.length === 0 ? (
+                      <div className="text-xs text-[var(--text-muted)] font-mono">No sector holdings identified.</div>
+                    ) : (
+                      allocations.sectors.map((s) => (
+                        <div key={s.name} className="text-xs font-mono">
+                          <div className="flex justify-between items-center mb-1">
+                            <span className="text-[var(--text-muted)] font-bold">{s.name}</span>
+                            <span className="text-[var(--text-muted)] font-semibold">{s.percentage.toFixed(1)}%</span>
+                          </div>
+                          <div className="w-full bg-neutral-900 h-1">
+                            <div style={{ width: `${s.percentage}%` }} className="bg-[var(--foreground)] h-full" />
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
               </div>
-            </div>
+            )}
+
+            {/* TAB CONTENT: ALERTS */}
+            {activeRightTab === 'ALERTS' && (
+              <div className="flex flex-col gap-6">
+                <div>
+                  <h3 className="text-sm font-bold tracking-tight uppercase font-mono mb-4 border-b border-[var(--border)] pb-2 flex items-center gap-1.5">
+                    <Bell className="w-4 h-4 text-amber-500" />
+                    Target Price & Custom FV
+                  </h3>
+
+                  {/* Add target alert form */}
+                  <form onSubmit={handleAddAlert} className="flex flex-col gap-2.5 mb-6 text-xs font-mono border border-[var(--border)] p-3 bg-neutral-900/10">
+                    <div className="font-bold text-[var(--text-muted)] uppercase text-[10px]">Set Price Target Alert</div>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        required
+                        placeholder="TICKER"
+                        value={alertTicker}
+                        onChange={(e) => setAlertTicker(e.target.value)}
+                        className="bg-[var(--background)] border border-[var(--border)] p-2 text-white w-24 uppercase focus:outline-none"
+                      />
+                      <input
+                        type="number"
+                        step="any"
+                        required
+                        placeholder="PRICE"
+                        value={alertPrice}
+                        onChange={(e) => setAlertPrice(e.target.value)}
+                        className="bg-[var(--background)] border border-[var(--border)] p-2 text-white flex-1 focus:outline-none"
+                      />
+                      <select
+                        value={alertCondition}
+                        onChange={(e) => setAlertCondition(e.target.value as 'ABOVE' | 'BELOW')}
+                        className="bg-[var(--background)] border border-[var(--border)] p-2 text-white font-mono focus:outline-none"
+                      >
+                        <option value="ABOVE">ABOVE</option>
+                        <option value="BELOW">BELOW</option>
+                      </select>
+                    </div>
+                    <button
+                      type="submit"
+                      className="bg-white text-black hover:bg-neutral-200 py-2 font-bold uppercase transition-all cursor-pointer"
+                    >
+                      Add Price Target Alert
+                    </button>
+                  </form>
+
+                  {/* Custom FV Override Form */}
+                  <form onSubmit={handleSaveFairValue} className="flex flex-col gap-2.5 mb-6 text-xs font-mono border border-[var(--border)] p-3 bg-neutral-900/10">
+                    <div className="font-bold text-[var(--text-muted)] uppercase text-[10px]">Override Fair Value (₹)</div>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        required
+                        placeholder="TICKER"
+                        value={fvOverrideTicker}
+                        onChange={(e) => setFvOverrideTicker(e.target.value)}
+                        className="bg-[var(--background)] border border-[var(--border)] p-2 text-white w-24 uppercase focus:outline-none"
+                      />
+                      <input
+                        type="number"
+                        step="any"
+                        placeholder="FAIR VALUE (empty to reset)"
+                        value={fvOverrideValue}
+                        onChange={(e) => setFvOverrideValue(e.target.value)}
+                        className="bg-[var(--background)] border border-[var(--border)] p-2 text-white flex-1 focus:outline-none"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="bg-white text-black hover:bg-neutral-200 py-2 font-bold uppercase transition-all cursor-pointer"
+                    >
+                      Save Fair Value
+                    </button>
+                  </form>
+
+                  {/* Manual Cron Trigger */}
+                  <button
+                    onClick={handleTriggerAlertCheck}
+                    disabled={loading}
+                    className="w-full mb-6 py-2 border border-amber-800 text-amber-500 hover:bg-amber-950/20 font-mono text-xs font-bold uppercase flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                    Run Manual Alert Check
+                  </button>
+
+                  {/* Active target alerts list */}
+                  <div className="font-bold text-[var(--text-muted)] uppercase text-[10px] mb-2 font-mono">Active Price Targets</div>
+                  <div className="flex flex-col gap-2 max-h-48 overflow-y-auto">
+                    {alerts.length === 0 ? (
+                      <div className="text-xs text-[var(--text-muted)] font-mono py-2 text-center border border-dashed border-[var(--border)]">No active targets.</div>
+                    ) : (
+                      alerts.map((a) => (
+                        <div key={a.id} className="flex justify-between items-center text-xs font-mono border border-[var(--border)] p-2 bg-neutral-900/20">
+                          <div>
+                            <span className="font-bold text-white bg-neutral-800 px-1 py-0.5 mr-2">{a.ticker}</span>
+                            <span className="text-[var(--text-muted)]">if {a.condition.toLowerCase()}</span>
+                            <span className="text-white font-bold ml-1.5">₹{a.targetPrice.toLocaleString('en-IN')}</span>
+                          </div>
+                          <button
+                            onClick={() => handleDeleteAlert(a.id)}
+                            className="text-red-500 hover:text-red-600 font-bold transition-all"
+                          >
+                            REMOVE
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  {/* Email Alerts Setup Form */}
+                  <form onSubmit={handleSaveEmailSettings} className="flex flex-col gap-3 mt-6 pt-6 border-t border-[var(--border)] text-xs font-mono">
+                    <h4 className="font-bold text-white uppercase text-[10px] flex items-center gap-1.5">
+                      <Mail className="w-3.5 h-3.5 text-indigo-500" />
+                      Email Alerts Configuration
+                    </h4>
+                    <div className="flex flex-col gap-2">
+                      <label className="text-[10px] text-[var(--text-muted)] uppercase">Recipient Email Address</label>
+                      <input
+                        type="email"
+                        required
+                        placeholder="investor@example.com"
+                        value={emailAddress}
+                        onChange={(e) => setEmailAddress(e.target.value)}
+                        className="bg-[var(--background)] border border-[var(--border)] p-2 text-white w-full focus:outline-none"
+                      />
+                    </div>
+                    
+                    <div className="flex flex-col gap-2.5 mt-1">
+                      <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[var(--text-muted)] hover:text-white">
+                        <input
+                          type="checkbox"
+                          checked={emailAlertsEnabled}
+                          onChange={(e) => setEmailAlertsEnabled(e.target.checked)}
+                          className="rounded-none bg-black border-[var(--border)] text-white accent-white focus:ring-0 w-3.5 h-3.5"
+                        />
+                        ENABLE EMAIL NOTIFICATIONS
+                      </label>
+
+                      <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[var(--text-muted)] hover:text-white ml-2">
+                        <input
+                          type="checkbox"
+                          checked={targetAlertsEnabled}
+                          onChange={(e) => setTargetAlertsEnabled(e.target.checked)}
+                          className="rounded-none bg-black border-[var(--border)] text-white accent-white focus:ring-0 w-3.5 h-3.5"
+                        />
+                        RECEIVE PRICE TARGET ALERTS
+                      </label>
+
+                      <label className="flex items-center gap-2 cursor-pointer text-[11px] text-[var(--text-muted)] hover:text-white ml-2">
+                        <input
+                          type="checkbox"
+                          checked={technicalAlertsEnabled}
+                          onChange={(e) => setTechnicalAlertsEnabled(e.target.checked)}
+                          className="rounded-none bg-black border-[var(--border)] text-white accent-white focus:ring-0 w-3.5 h-3.5"
+                        />
+                        RECEIVE TECHNICAL ALERTS
+                      </label>
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="bg-white text-black hover:bg-neutral-200 py-2 font-bold uppercase transition-all cursor-pointer mt-1"
+                    >
+                      Save Email Config
+                    </button>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {/* TAB CONTENT: INSIDER */}
+            {activeRightTab === 'INSIDER' && (
+              <div className="flex flex-col gap-4">
+                <h3 className="text-sm font-bold tracking-tight uppercase font-mono border-b border-[var(--border)] pb-2 flex items-center gap-1.5">
+                  <ShieldAlert className="w-4 h-4 text-rose-500" />
+                  Insider & Bulk Deals
+                </h3>
+                <div className="flex flex-col gap-3 max-h-96 overflow-y-auto pr-1">
+                  {insiderAlerts.length === 0 ? (
+                    <div className="text-xs text-[var(--text-muted)] py-4 text-center border border-dashed border-[var(--border)]">
+                      No recent insider transactions or bulk deals detected.
+                    </div>
+                  ) : (
+                    insiderAlerts.map((deal, idx) => (
+                      <div key={idx} className="border border-[var(--border)] p-3 bg-neutral-900/10 font-mono text-xs">
+                        <div className="flex justify-between items-start mb-1.5">
+                          <div>
+                            <span className="font-bold text-white bg-neutral-800 px-1 py-0.5 mr-1.5">{deal.ticker}</span>
+                            <span className={`text-[9px] px-1 py-0.25 font-bold uppercase ${deal.type.includes('Buying') || deal.type.includes('Bulk') ? 'border border-green-800 bg-green-950/20 text-green-500' : 'border border-rose-800 bg-rose-950/20 text-rose-500'}`}>
+                              {deal.type}
+                            </span>
+                          </div>
+                          <span className="text-[10px] text-[var(--text-muted)]">{deal.date}</span>
+                        </div>
+                        <div className="text-[var(--text-muted)] text-[11px] leading-tight mb-1">
+                          <span className="font-bold text-neutral-300">{deal.acquirer}</span>
+                        </div>
+                        <div className="flex justify-between text-[10px] text-[var(--text-muted)] pt-1 border-t border-neutral-900">
+                          <span>Qty: <strong className="text-white">{deal.quantity}</strong></span>
+                          {deal.value !== 'N/A' && <span>Value: <strong className="text-white">{deal.value}</strong></span>}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* TAB CONTENT: EMAILS */}
+            {activeRightTab === 'EMAILS' && (
+              <div className="flex flex-col gap-4">
+                <h3 className="text-sm font-bold tracking-tight uppercase font-mono border-b border-[var(--border)] pb-2 flex items-center gap-1.5">
+                  <Mail className="w-4 h-4 text-indigo-500" />
+                  Simulated Mailbox Logs
+                </h3>
+                <p className="text-[10px] text-[var(--text-muted)] leading-relaxed font-mono">
+                  This panel logs all technical alerts and price targets sent to your email inbox. (Nodemailer simulated environment).
+                </p>
+                <div className="flex flex-col gap-3.5 max-h-96 overflow-y-auto pr-1">
+                  {emailLogs.length === 0 ? (
+                    <div className="text-xs text-[var(--text-muted)] py-4 text-center border border-dashed border-[var(--border)]">
+                      Inbox is empty. Trigger alert checks to generate mail logs.
+                    </div>
+                  ) : (
+                    emailLogs.map((log: any) => (
+                      <div key={log.id} className="border border-[var(--border)] bg-neutral-950 p-3 font-mono text-[11px] leading-relaxed relative">
+                        <div className="absolute right-3 top-3 text-[9px] text-[var(--text-muted)]">
+                          {new Date(log.sent_at).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
+                        </div>
+                        <div className="text-green-500 font-bold mb-1 uppercase tracking-tight text-[10px]">
+                          [{log.alert_type}] DELIVERED
+                        </div>
+                        <div className="text-white font-bold mb-1.5">Subject: {log.subject}</div>
+                        <div className="text-[var(--text-muted)] whitespace-pre-wrap font-sans bg-black p-2 border border-neutral-900 mt-2 text-xs">
+                          {log.body}
+                        </div>
+                        <div className="text-[9px] text-[var(--text-muted)] mt-2">
+                          Sent: {new Date(log.sent_at).toLocaleDateString('en-IN')}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* DYNAMIC VOLATILITY & ALERTS ENGINE */}
@@ -1616,9 +2625,12 @@ export default function Dashboard() {
               ) : (
                 activeAlerts.map((a, idx) => (
                   <div key={idx} className="border-l-2 border-[var(--foreground)] pl-3 py-1 font-mono">
-                    <div className="flex items-center gap-1.5 text-xs">
-                      <span className="font-bold text-[var(--foreground)] bg-neutral-900 px-1 py-0.5">{a.symbol}</span>
-                      <span className="text-[10px] text-[var(--text-muted)] border border-[var(--border)] px-1 font-bold">{a.type}</span>
+                    <div className="flex items-center justify-between gap-1.5 text-xs">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-bold text-[var(--foreground)] bg-neutral-900 px-1 py-0.5">{a.symbol}</span>
+                        <span className="text-[10px] text-[var(--text-muted)] border border-[var(--border)] px-1 font-bold">{a.type}</span>
+                      </div>
+                      <span className="text-[9px] text-[var(--text-muted)] font-mono">{a.date}</span>
                     </div>
                     <div className="text-[10px] text-[var(--text-muted)] mt-1 leading-relaxed">{a.desc}</div>
                   </div>
@@ -1652,7 +2664,7 @@ export default function Dashboard() {
                   }
 
                   // Sort news items by providerPublishTime descending
-                  const sortedNews = [...newsItems].sort((a, b) => b.providerPublishTime - a.providerPublishTime).slice(0, 5);
+                  const sortedNews = [...newsItems].sort((a, b) => b.providerPublishTime - a.providerPublishTime).slice(0, 6);
 
                   return sortedNews.map((n, idx) => (
                     <a
