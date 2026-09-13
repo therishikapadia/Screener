@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Plus, 
   Trash2, 
@@ -9,7 +9,8 @@ import {
   TrendingUp, 
   AlertCircle, 
   Layers, 
-  ChevronRight, 
+  ChevronRight,
+  ChevronDown, 
   X, 
   Settings, 
   HelpCircle,
@@ -30,7 +31,9 @@ import {
   ShieldAlert,
   Activity,
   Copy,
-  Check
+  Check,
+  Search,
+  PieChart
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -43,6 +46,8 @@ import {
   CartesianGrid
 } from 'recharts';
 import { calculateFactorScore, calculateActionIndicator } from '../lib/stock-analysis';
+import { StockSearchModal } from '../components/StockSearchModal';
+import { requestNotificationPermission, sendAlertNotification } from '../lib/notifications';
 
 // Types
 interface Transaction {
@@ -82,6 +87,7 @@ interface StockQuote {
   dividendYield?: number | null;
   debtToEquity?: number | null;
   profitMargin?: number | null;
+  regularMarketTime?: string | null;
   news?: any[];
   error?: boolean;
   twoHundredDayAverage?: number | null;
@@ -136,6 +142,22 @@ export default function Dashboard() {
     'expectedReturn', 'buySellSuggestion', 'pbRatio', 'industryPb', 'roce', 'roc', 'beta'
   ]);
   const [showMetricConfig, setShowMetricConfig] = useState<boolean>(false);
+  const metricDropdownRef = useRef<HTMLDivElement>(null);
+
+  // Close metrics dropdown when clicking outside
+  useEffect(() => {
+    function handleClickOutside(event: MouseEvent) {
+      if (metricDropdownRef.current && !metricDropdownRef.current.contains(event.target as Node)) {
+        setShowMetricConfig(false);
+      }
+    }
+    if (showMetricConfig) {
+      document.addEventListener('mousedown', handleClickOutside);
+    }
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [showMetricConfig]);
 
   // Sorting state
   const [sortBy, setSortBy] = useState<string>('ticker');
@@ -203,6 +225,10 @@ export default function Dashboard() {
   const [stockData, setStockData] = useState<{ [symbol: string]: StockQuote }>({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Dynamic search modal & mobile navigation state
+  const [showSearchModal, setShowSearchModal] = useState(false);
+  const [mobileActiveTab, setMobileActiveTab] = useState<'HOLDINGS' | 'CHARTS' | 'ALERTS' | 'ACTIONS'>('HOLDINGS');
 
   // Chart & Benchmarking State
   const [chartTicker, setChartTicker] = useState<string>('^NSEI'); // Default to Nifty 50 benchmark
@@ -375,7 +401,15 @@ export default function Dashboard() {
       const res = await fetch('/api/cron/check-alerts?runAll=true');
       const data = await res.json();
       if (data.success) {
-        alert(`Alert evaluation complete!\n\nTriggered: ${data.triggered.length > 0 ? data.triggered.join(', ') : 'None'}`);
+        if (data.triggered && data.triggered.length > 0) {
+          data.triggered.forEach((alertMsg: string) => {
+            sendAlertNotification({
+              title: '🎯 Price Target Triggered!',
+              body: alertMsg,
+            });
+          });
+        }
+        alert(`Alert evaluation complete!\n\nTriggered: ${data.triggered && data.triggered.length > 0 ? data.triggered.join(', ') : 'None'}`);
         fetchAlertsAndInsider();
       }
     } catch (err) {
@@ -679,6 +713,41 @@ export default function Dashboard() {
       console.error('Error logging transaction', err);
     } finally {
       setLoading(false);
+    }
+  };
+
+  // Quick Add Transaction directly from Search Modal
+  const handleQuickAddStockTransaction = async (data: {
+    portfolio: string;
+    ticker: string;
+    type: 'BUY' | 'SELL';
+    quantity: number;
+    price: number;
+    date: string;
+  }) => {
+    let formattedTicker = data.ticker.trim().toUpperCase();
+    if (!formattedTicker.includes('.') && /^[A-Z]+$/.test(formattedTicker)) {
+      formattedTicker = `${formattedTicker}.NS`;
+    }
+
+    const res = await fetch('/api/transactions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        portfolioName: data.portfolio,
+        ticker: formattedTicker,
+        type: data.type,
+        quantity: data.quantity,
+        price: data.price,
+        date: data.date,
+      }),
+    });
+
+    const json = await res.json();
+    if (json.success) {
+      await loadPortfolios();
+    } else {
+      throw new Error(json.error || 'Failed to record transaction');
     }
   };
 
@@ -1104,13 +1173,24 @@ export default function Dashboard() {
     portfolioHoldings.forEach((h) => {
       if (h.quantity === 0) return;
       const quote = h.quote;
+      // Format actual market quote date/time if provided, fallback to current formatted date
+      let alertDateStr = currentDateStr;
+      if (quote.regularMarketTime) {
+        try {
+          alertDateStr = new Date(quote.regularMarketTime).toLocaleDateString('en-IN', {
+            day: '2-digit',
+            month: 'short',
+            year: 'numeric'
+          });
+        } catch (e) {}
+      }
 
       if (Math.abs(quote.changePercent) >= 3.0) {
         alerts.push({
           symbol: h.ticker,
           type: 'PRICE_VOLATILITY',
           desc: `Intraday swing of ${quote.changePercent.toFixed(2)}% (Current Price: ₹${quote.price})`,
-          date: currentDateStr
+          date: alertDateStr
         });
       }
 
@@ -1120,7 +1200,7 @@ export default function Dashboard() {
           symbol: h.ticker,
           type: 'VOLUME_SPIKE',
           desc: `Trading volume is ${multiplier}x normal average volume (${quote.volume.toLocaleString('en-IN')} shares)`,
-          date: currentDateStr
+          date: alertDateStr
         });
       }
 
@@ -1129,7 +1209,7 @@ export default function Dashboard() {
           symbol: h.ticker,
           type: 'VOLUME_DECLINE',
           desc: `Extremely thin volume detected relative to average levels (${quote.volume.toLocaleString('en-IN')} shares)`,
-          date: currentDateStr
+          date: alertDateStr
         });
       }
 
@@ -1138,7 +1218,7 @@ export default function Dashboard() {
           symbol: h.ticker,
           type: 'HIGH_52W',
           desc: `Trading near 52-week High of ₹${quote.fiftyTwoWeekHigh} (Current: ₹${quote.price})`,
-          date: currentDateStr
+          date: alertDateStr
         });
       }
 
@@ -1147,13 +1227,32 @@ export default function Dashboard() {
           symbol: h.ticker,
           type: 'LOW_52W',
           desc: `Trading near 52-week Low of ₹${quote.fiftyTwoWeekLow} (Current: ₹${quote.price})`,
-          date: currentDateStr
+          date: alertDateStr
         });
       }
     });
 
     return alerts;
   }, [portfolioHoldings]);
+
+  // Request notification permissions once user logs in
+  useEffect(() => {
+    if (currentUser) {
+      requestNotificationPermission();
+    }
+  }, [currentUser]);
+
+  // Fire native/web notifications when active anomalies or price targets trigger
+  useEffect(() => {
+    if (activeAlerts.length > 0) {
+      activeAlerts.forEach((alert) => {
+        sendAlertNotification({
+          title: `⚠️ Market Alert: ${alert.symbol}`,
+          body: `${alert.type}: ${alert.desc}`,
+        });
+      });
+    }
+  }, [activeAlerts]);
 
   // Loading Session Screen
   if (sessionLoading) {
@@ -1252,7 +1351,7 @@ export default function Dashboard() {
 
   // Authenticated Dashboard Layout
   return (
-    <div className="flex flex-col min-h-screen bg-[var(--background)] text-[var(--foreground)] px-4 md:px-8 py-6 selection:bg-neutral-800 transition-colors duration-200">
+    <div className="flex flex-col min-h-screen bg-[var(--background)] text-[var(--foreground)] px-3 sm:px-6 md:px-8 py-4 sm:py-6 selection:bg-neutral-800 transition-colors duration-200">
       
       {/* LOCALSTORAGE MIGRATION DIALOG */}
       {showMigrationModal && (
@@ -1299,23 +1398,23 @@ export default function Dashboard() {
       )}
 
       {/* HEADER SECTION */}
-      <header className="flex flex-col md:flex-row justify-between items-start md:items-center border-b border-[var(--border)] pb-6 mb-8 gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-2xl font-bold tracking-tighter">SCREENER</h1>
-            <span className="text-xs px-2 py-0.5 border border-[var(--border)] text-[var(--text-muted)] font-mono">IND_MARKET</span>
+      <header className="flex flex-col lg:flex-row justify-between items-start lg:items-center border-b border-[var(--border)] pb-4 sm:pb-6 mb-6 sm:mb-8 gap-4">
+        <div className="w-full lg:w-auto">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tighter">SCREENER</h1>
+            <span className="text-[11px] sm:text-xs px-2 py-0.5 border border-[var(--border)] text-[var(--text-muted)] font-mono">IND_MARKET</span>
             <span className="text-[10px] px-1.5 py-0.5 bg-neutral-900 border border-[var(--border)] text-green-500 font-mono flex items-center gap-1">
               <Database className="w-2.5 h-2.5" /> NEON_CLOUD
             </span>
           </div>
-          <p className="text-[var(--text-muted)] text-xs mt-1">Stark high-contrast multi-portfolio holdings tracker & benchmark toolkit</p>
+          <p className="text-[var(--text-muted)] text-[11px] sm:text-xs mt-1">Stark high-contrast multi-portfolio holdings tracker & benchmark toolkit</p>
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap w-full md:w-auto">
+        <div className="flex items-center gap-2 flex-wrap w-full lg:w-auto">
           {/* Theme switcher toggle button */}
           <button
             onClick={toggleTheme}
-            className="flex items-center gap-1.5 px-3 py-1.5 border border-[var(--border)] hover:border-[var(--foreground)] text-xs text-[var(--text-muted)] hover:text-[var(--foreground)] transition-all cursor-pointer font-mono"
+            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 border border-[var(--border)] hover:border-[var(--foreground)] text-xs text-[var(--text-muted)] hover:text-[var(--foreground)] transition-all cursor-pointer font-mono"
             title="Toggle theme"
           >
             {theme === 'dark' ? (
@@ -1332,32 +1431,32 @@ export default function Dashboard() {
           </button>
 
           {/* Active User Widget & Explicit Logout Button */}
-          <div className="flex items-center gap-2 border border-[var(--border)] bg-[var(--card-bg)] px-3 py-1.5 font-mono text-xs text-[var(--text-muted)]">
+          <div className="flex items-center gap-2 border border-[var(--border)] bg-[var(--card-bg)] px-2.5 sm:px-3 py-1.5 font-mono text-xs text-[var(--text-muted)]">
             <User className="w-3.5 h-3.5 text-neutral-600" />
-            <span className="font-bold text-[var(--foreground)] uppercase">{currentUser.username}</span>
+            <span className="font-bold text-[var(--foreground)] uppercase max-w-[100px] truncate">{currentUser.username}</span>
             <button
               onClick={handleLogout}
-              className="ml-3 pl-3 border-l border-[var(--border)] text-red-500 hover:text-red-600 hover:underline font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+              className="ml-2 pl-2 border-l border-[var(--border)] text-red-500 hover:text-red-600 hover:underline font-bold transition-all flex items-center gap-1 cursor-pointer"
               title="Logout session"
             >
               <LogOut className="w-3.5 h-3.5" />
-              <span>LOGOUT</span>
+              <span className="hidden sm:inline">LOGOUT</span>
             </button>
           </div>
 
-          {/* Portfolio Tabs Selector */}
-          <div className="flex border border-[var(--border)] rounded bg-black overflow-hidden text-xs items-center">
+          {/* Portfolio Tabs Selector - horizontally scrollable on mobile */}
+          <div className="flex border border-[var(--border)] rounded bg-black overflow-x-auto text-xs items-center max-w-full">
             <button
               onClick={() => setSelectedPortfolio('MASTER_ROLLUP')}
-              className={`px-3 py-2 border-r border-[var(--border)] transition-colors font-semibold ${isMaster ? 'bg-white text-black font-bold' : 'text-neutral-400 hover:text-white'}`}
+              className={`px-2.5 sm:px-3 py-1.5 sm:py-2 border-r border-[var(--border)] transition-colors font-semibold whitespace-nowrap ${isMaster ? 'bg-white text-black font-bold' : 'text-neutral-400 hover:text-white'}`}
             >
-              Master Rollup View
+              Master Rollup
             </button>
             {Object.keys(portfolios).map((name) => (
-              <div key={name} className="flex items-center border-r border-[var(--border)] bg-black text-xs">
+              <div key={name} className="flex items-center border-r border-[var(--border)] bg-black text-xs whitespace-nowrap">
                 <button
                   onClick={() => setSelectedPortfolio(name)}
-                  className={`px-3 py-2 transition-colors ${selectedPortfolio === name ? 'bg-white text-black font-semibold' : 'text-neutral-400 hover:text-white'}`}
+                  className={`px-2.5 sm:px-3 py-1.5 sm:py-2 transition-colors ${selectedPortfolio === name ? 'bg-white text-black font-semibold' : 'text-neutral-400 hover:text-white'}`}
                 >
                   {name}
                 </button>
@@ -1366,7 +1465,7 @@ export default function Dashboard() {
                     e.stopPropagation();
                     handleDeletePortfolio(name);
                   }}
-                  className="px-1.5 py-2 text-neutral-600 hover:text-red-500 transition-colors border-l border-neutral-900"
+                  className="px-1.5 py-1.5 sm:py-2 text-neutral-600 hover:text-red-500 transition-colors border-l border-neutral-900"
                   title={`Delete ${name}`}
                 >
                   <X className="w-2.5 h-2.5" />
@@ -1382,27 +1481,38 @@ export default function Dashboard() {
                 handleCreatePortfolio(name);
               }
             }}
-            className="flex items-center gap-1.5 px-3 py-2 border border-[var(--border)] hover:border-[var(--foreground)] text-xs text-[var(--text-muted)] hover:text-[var(--foreground)] transition-all cursor-pointer font-mono"
+            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 border border-[var(--border)] hover:border-[var(--foreground)] text-xs text-[var(--text-muted)] hover:text-[var(--foreground)] transition-all cursor-pointer font-mono"
           >
             <FolderPlus className="w-3.5 h-3.5" />
-            + Portfolio
+            <span className="hidden xs:inline">+ Portfolio</span>
+          </button>
+
+          {/* Quick Search & Add Stock Button */}
+          <button
+            onClick={() => setShowSearchModal(true)}
+            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 bg-[var(--foreground)] text-[var(--background)] hover:opacity-90 text-xs font-mono font-bold transition-all cursor-pointer"
+            title="Search stocks & view live price"
+          >
+            <Search className="w-3.5 h-3.5" />
+            <span>Search Stock</span>
           </button>
 
           <button
             onClick={() => fetchStockData(activeSymbols)}
             disabled={loading}
-            className="flex items-center gap-1.5 px-3 py-2 border border-[var(--border)] hover:border-[var(--foreground)] text-xs transition-all disabled:opacity-50 font-mono cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 border border-[var(--border)] hover:border-[var(--foreground)] text-xs transition-all disabled:opacity-50 font-mono cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Refresh
+            <span className="hidden sm:inline">Refresh</span>
           </button>
           
           <button
             onClick={() => setShowJsonImport(!showJsonImport)}
-            className="flex items-center gap-1.5 px-3 py-2 border border-[var(--border)] hover:border-[var(--foreground)] text-xs transition-all font-mono cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 border border-[var(--border)] hover:border-[var(--foreground)] text-xs transition-all font-mono cursor-pointer"
           >
             <FileCode className="w-3.5 h-3.5" />
-            Bulk Import
+            <span className="hidden sm:inline">Bulk Import</span>
+            <span className="sm:hidden">Import</span>
           </button>
         </div>
       </header>
@@ -1415,57 +1525,100 @@ export default function Dashboard() {
       )}
 
       {/* CORE HERO P&L CARDS */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 mb-8">
-        <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4">
-          <div className="text-[var(--text-muted)] text-xs font-mono">TOTAL VALUE</div>
-          <div className="text-2xl font-bold mt-1 tracking-tight">₹{totals.currentValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</div>
-          <div className="text-xs text-[var(--text-muted)] mt-2 font-mono">Cost Basis: ₹{totals.totalCost.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</div>
+      <section className="grid grid-cols-2 lg:grid-cols-5 gap-2.5 sm:gap-4 mb-4 sm:mb-8">
+        <div className="border border-[var(--border)] bg-[var(--card-bg)] p-3 sm:p-4">
+          <div className="text-[var(--text-muted)] text-[10px] sm:text-xs font-mono">TOTAL VALUE</div>
+          <div className="text-lg sm:text-2xl font-bold mt-0.5 sm:mt-1 tracking-tight">₹{totals.currentValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</div>
+          <div className="text-[10px] sm:text-xs text-[var(--text-muted)] mt-1 sm:mt-2 font-mono truncate">Cost: ₹{totals.totalCost.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</div>
         </div>
 
-        <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4">
-          <div className="text-[var(--text-muted)] text-xs font-mono">TODAY'S PROFIT</div>
-          <div className={`text-2xl font-bold mt-1 tracking-tight flex items-center gap-1 ${totals.todayProfit >= 0 ? 'text-green-500' : 'text-red-500'}`}>
+        <div className="border border-[var(--border)] bg-[var(--card-bg)] p-3 sm:p-4">
+          <div className="text-[var(--text-muted)] text-[10px] sm:text-xs font-mono">TODAY'S PROFIT</div>
+          <div className={`text-lg sm:text-2xl font-bold mt-0.5 sm:mt-1 tracking-tight flex items-center gap-0.5 ${totals.todayProfit >= 0 ? 'text-green-500' : 'text-red-500'}`}>
             {totals.todayProfit >= 0 ? '+' : ''}
             ₹{totals.todayProfit.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
           </div>
-          <div className={`text-xs mt-2 font-semibold ${totals.todayReturn >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+          <div className={`text-[10px] sm:text-xs mt-1 sm:mt-2 font-semibold ${totals.todayReturn >= 0 ? 'text-green-600' : 'text-red-600'}`}>
             {totals.todayReturn >= 0 ? '+' : ''}{totals.todayReturn.toFixed(2)}%
           </div>
         </div>
 
-        <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4">
-          <div className="text-[var(--text-muted)] text-xs font-mono">UNREALIZED P&L</div>
-          <div className={`text-2xl font-bold mt-1 tracking-tight flex items-center gap-1 ${totals.totalUnrealized >= 0 ? 'text-green-500' : 'text-red-500'}`}>
+        <div className="border border-[var(--border)] bg-[var(--card-bg)] p-3 sm:p-4">
+          <div className="text-[var(--text-muted)] text-[10px] sm:text-xs font-mono">UNREALIZED P&L</div>
+          <div className={`text-lg sm:text-2xl font-bold mt-0.5 sm:mt-1 tracking-tight flex items-center gap-0.5 ${totals.totalUnrealized >= 0 ? 'text-green-500' : 'text-red-500'}`}>
             {totals.totalUnrealized >= 0 ? '+' : ''}
             ₹{totals.totalUnrealized.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
           </div>
-          <div className={`text-xs mt-2 font-semibold ${totals.unrealizedReturn >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+          <div className={`text-[10px] sm:text-xs mt-1 sm:mt-2 font-semibold ${totals.unrealizedReturn >= 0 ? 'text-green-600' : 'text-red-600'}`}>
             {totals.unrealizedReturn >= 0 ? '+' : ''}{totals.unrealizedReturn.toFixed(2)}%
           </div>
         </div>
 
-        <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4">
-          <div className="text-[var(--text-muted)] text-xs font-mono">REALIZED P&L</div>
-          <div className={`text-2xl font-bold mt-1 tracking-tight ${totals.totalRealized >= 0 ? 'text-green-500' : 'text-red-500'}`}>
+        <div className="border border-[var(--border)] bg-[var(--card-bg)] p-3 sm:p-4">
+          <div className="text-[var(--text-muted)] text-[10px] sm:text-xs font-mono">REALIZED P&L</div>
+          <div className={`text-lg sm:text-2xl font-bold mt-0.5 sm:mt-1 tracking-tight ${totals.totalRealized >= 0 ? 'text-green-500' : 'text-red-500'}`}>
             {totals.totalRealized >= 0 ? '+' : ''}
             ₹{totals.totalRealized.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
           </div>
-          <div className="text-xs text-[var(--text-muted)] mt-2 font-mono">Locked-in portfolio gains</div>
+          <div className="text-[10px] sm:text-xs text-[var(--text-muted)] mt-1 sm:mt-2 font-mono truncate">Locked gains</div>
         </div>
 
-        <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4">
-          <div className="text-[var(--text-muted)] text-xs font-mono">PORTFOLIO VOLATILITY (BETA)</div>
-          <div className="text-2xl font-bold mt-1 tracking-tight flex items-center gap-2">
+        <div className="border border-[var(--border)] bg-[var(--card-bg)] p-3 sm:p-4 col-span-2 lg:col-span-1">
+          <div className="text-[var(--text-muted)] text-[10px] sm:text-xs font-mono">PORTFOLIO VOLATILITY (BETA)</div>
+          <div className="text-lg sm:text-2xl font-bold mt-0.5 sm:mt-1 tracking-tight flex items-center gap-2">
             {totals.portfolioBeta !== null ? totals.portfolioBeta.toFixed(2) : 'N/A'}
             {totals.portfolioBeta !== null && (
-              <span className="text-xs font-mono px-1.5 py-0.5 border border-[var(--border)] text-[var(--text-muted)] self-center">
+              <span className="text-[9px] sm:text-xs font-mono px-1 py-0.5 border border-[var(--border)] text-[var(--text-muted)]">
                 {totals.portfolioBeta > 1.0 ? 'HIGH_VOL' : totals.portfolioBeta < 1.0 ? 'STABLE' : 'MARKET'}
               </span>
             )}
           </div>
-          <div className="text-xs text-[var(--text-muted)] mt-2">Weighted average beta vs Nifty 50</div>
+          <div className="text-[10px] sm:text-xs text-[var(--text-muted)] mt-1 sm:mt-2">vs Nifty 50</div>
         </div>
       </section>
+
+      {/* MOBILE VIEW SEGMENTED CONTROLLER (Visible only on mobile/tablet < xl) */}
+      <div className="xl:hidden flex border border-[var(--border)] bg-black text-xs font-mono mb-4 overflow-x-auto">
+        <button
+          onClick={() => setMobileActiveTab('HOLDINGS')}
+          className={`flex-1 min-w-[80px] py-2.5 text-center font-bold text-xs transition-colors flex items-center justify-center gap-1 ${
+            mobileActiveTab === 'HOLDINGS' ? 'bg-white text-black' : 'text-neutral-400 hover:text-white'
+          }`}
+        >
+          <Layers className="w-3.5 h-3.5" />
+          Holdings
+        </button>
+        <button
+          onClick={() => setMobileActiveTab('CHARTS')}
+          className={`flex-1 min-w-[80px] py-2.5 text-center font-bold text-xs transition-colors flex items-center justify-center gap-1 ${
+            mobileActiveTab === 'CHARTS' ? 'bg-white text-black' : 'text-neutral-400 hover:text-white'
+          }`}
+        >
+          <TrendingUp className="w-3.5 h-3.5" />
+          Charts
+        </button>
+        <button
+          onClick={() => setMobileActiveTab('ALERTS')}
+          className={`flex-1 min-w-[80px] py-2.5 text-center font-bold text-xs transition-colors flex items-center justify-center gap-1 ${
+            mobileActiveTab === 'ALERTS' ? 'bg-white text-black' : 'text-neutral-400 hover:text-white'
+          }`}
+        >
+          <Bell className="w-3.5 h-3.5" />
+          Alerts
+          {activeAlerts.length > 0 && (
+            <span className="w-2 h-2 rounded-full bg-red-500 inline-block"></span>
+          )}
+        </button>
+        <button
+          onClick={() => setMobileActiveTab('ACTIONS')}
+          className={`flex-1 min-w-[80px] py-2.5 text-center font-bold text-xs transition-colors flex items-center justify-center gap-1 ${
+            mobileActiveTab === 'ACTIONS' ? 'bg-white text-black' : 'text-neutral-400 hover:text-white'
+          }`}
+        >
+          <Plus className="w-3.5 h-3.5" />
+          Manage
+        </button>
+      </div>
 
       {/* BULK IMPORT POPUP PANEL */}
       {showJsonImport && (
@@ -1530,17 +1683,17 @@ export default function Dashboard() {
         <div className="xl:col-span-2 flex flex-col gap-8">
           
           {/* ACTIVE HOLDINGS TABLE */}
-          <div className="border border-[var(--border)] bg-[var(--card-bg)] p-6">
-            <div className="flex justify-between items-center mb-6">
+          <div className={`border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6 ${mobileActiveTab === 'HOLDINGS' ? 'block' : 'hidden xl:block'}`}>
+            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 sm:gap-4 mb-4 sm:mb-6">
               <div>
-                <h2 className="text-lg font-bold tracking-tight uppercase font-mono">
+                <h2 className="text-base sm:text-lg font-bold tracking-tight uppercase font-mono">
                   {isMaster ? 'Cross-Portfolio Rollup' : `${selectedPortfolio} Holdings`}
                 </h2>
-                <p className="text-[var(--text-muted)] text-xs mt-1">Active holdings and financial returns</p>
+                <p className="text-[var(--text-muted)] text-[11px] sm:text-xs mt-0.5">Active holdings and financial returns</p>
               </div>
 
               {/* Dynamic metric config toggle */}
-              <div className="flex items-center gap-2 relative">
+              <div ref={metricDropdownRef} className="flex items-center gap-2 relative self-end sm:self-auto">
                 <button
                   onClick={copyHoldingsToClipboard}
                   className="flex items-center gap-1.5 px-2.5 py-1.5 border border-[var(--border)] hover:border-[var(--foreground)] text-xs font-mono cursor-pointer"
@@ -1551,34 +1704,58 @@ export default function Dashboard() {
 
                 <button
                   onClick={() => setShowMetricConfig(!showMetricConfig)}
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 border border-[var(--border)] hover:border-[var(--foreground)] text-xs font-mono cursor-pointer"
+                  className={`flex items-center gap-1.5 px-2.5 py-1.5 border border-[var(--border)] hover:border-[var(--foreground)] text-xs font-mono cursor-pointer transition-colors ${showMetricConfig ? 'bg-[var(--foreground)] text-[var(--background)]' : ''}`}
                 >
                   <Settings className="w-3.5 h-3.5" />
                   Metrics
                 </button>
 
                 {showMetricConfig && (
-                  <div className="absolute right-0 mt-2 w-56 border border-[var(--border)] bg-[var(--background)] p-4 z-50 shadow-2xl">
-                    <div className="text-xs font-bold font-mono text-[var(--text-muted)] mb-2 border-b border-[var(--border)] pb-1.5">VISIBLE COLUMNS</div>
-                    <div className="flex flex-col gap-2 max-h-60 overflow-y-auto">
+                  <div className="absolute right-0 top-full mt-2 w-64 border border-[var(--border)] bg-[var(--background)] p-4 z-50 shadow-2xl animate-in fade-in-50 duration-150">
+                    <div className="flex items-center justify-between pb-2 mb-3 border-b border-[var(--border)]">
+                      <div className="text-xs font-bold font-mono text-[var(--foreground)]">VISIBLE COLUMNS</div>
+                      <button
+                        onClick={() => setShowMetricConfig(false)}
+                        className="p-1 hover:bg-neutral-800 text-[var(--text-muted)] hover:text-white rounded transition-colors cursor-pointer"
+                        title="Close metrics menu"
+                        aria-label="Close"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="flex flex-col gap-2.5 max-h-64 overflow-y-auto pr-1">
                       {DEFAULT_METRIC_OPTIONS.map((m) => (
-                        <label key={m.key} className="flex items-center gap-2 text-xs cursor-pointer hover:text-[var(--foreground)] text-[var(--text-muted)]">
+                        <label key={m.key} className="flex items-center gap-2 text-xs cursor-pointer hover:text-[var(--foreground)] text-[var(--text-muted)] select-none">
                           <input
                             type="checkbox"
                             checked={visibleMetrics.includes(m.key)}
                             onChange={() => toggleMetric(m.key)}
-                            className="rounded-none bg-black border-[var(--border)] text-white accent-white focus:ring-0 w-3.5 h-3.5"
+                            className="rounded-none bg-black border-[var(--border)] text-white accent-white focus:ring-0 w-3.5 h-3.5 cursor-pointer"
                           />
-                          {m.label}
+                          <span>{m.label}</span>
                         </label>
                       ))}
+                    </div>
+                    <div className="mt-3 pt-2.5 border-t border-[var(--border)] flex justify-between items-center text-[10px] font-mono text-[var(--text-muted)]">
+                      <span>{visibleMetrics.length} of {DEFAULT_METRIC_OPTIONS.length} active</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowMetricConfig(false)}
+                        className="px-2.5 py-1 bg-[var(--foreground)] text-[var(--background)] font-bold uppercase hover:opacity-90 transition-opacity cursor-pointer text-xs"
+                      >
+                        Done
+                      </button>
                     </div>
                   </div>
                 )}
               </div>
             </div>
 
-            <div className="overflow-x-auto">
+            <div className="block sm:hidden text-[10px] font-mono text-[var(--text-muted)] mb-2 flex items-center gap-1">
+              <span>← Swipe table horizontally to view all metrics →</span>
+            </div>
+
+            <div className="overflow-x-auto -mx-4 sm:mx-0 px-4 sm:px-0">
               <table className="w-full text-left text-xs border-collapse min-w-[900px]" style={{ tableLayout: 'fixed' }}>
                 <thead>
                   <tr className="border-b border-[var(--border)] text-[var(--text-muted)] font-mono uppercase select-none">
@@ -1945,10 +2122,10 @@ export default function Dashboard() {
           </div>
 
           {/* HISTORICAL BENCHMARK CHART */}
-          <div className="border border-[var(--border)] bg-[var(--card-bg)] p-6">
-            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-6">
+          <div className={`border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6 ${mobileActiveTab === 'CHARTS' ? 'block' : 'hidden xl:block'}`}>
+            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 sm:gap-4 mb-4 sm:mb-6">
               <div>
-                <h2 className="text-lg font-bold tracking-tight uppercase font-mono flex items-center gap-2">
+                <h2 className="text-base sm:text-lg font-bold tracking-tight uppercase font-mono flex items-center gap-2">
                   <TrendingUp className="w-4 h-4" />
                   NIFTY 50 BENCHMARKING
                 </h2>
@@ -1958,12 +2135,12 @@ export default function Dashboard() {
               </div>
 
               {/* Time Horizon Selection */}
-              <div className="flex border border-[var(--border)] bg-black overflow-hidden text-xs rounded font-mono">
+              <div className="flex border border-[var(--border)] bg-black overflow-hidden text-xs rounded font-mono shrink-0">
                 {['1W', '1M', '6M', '1Y'].map((range) => (
                   <button
                     key={range}
                     onClick={() => setChartRange(range)}
-                    className={`px-3 py-1.5 transition-colors ${chartRange === range ? 'bg-white text-black font-semibold' : 'text-neutral-400 hover:text-white'}`}
+                    className={`px-2.5 sm:px-3 py-1 sm:py-1.5 transition-colors text-xs ${chartRange === range ? 'bg-white text-black font-semibold' : 'text-neutral-400 hover:text-white'}`}
                   >
                     {range}
                   </button>
@@ -1972,15 +2149,15 @@ export default function Dashboard() {
             </div>
 
             {chartLoading ? (
-              <div className="h-72 flex justify-center items-center font-mono text-xs text-[var(--text-muted)]">
+              <div className="h-64 sm:h-72 flex justify-center items-center font-mono text-xs text-[var(--text-muted)]">
                 Fetching chart records...
               </div>
             ) : chartData.length === 0 ? (
-              <div className="h-72 flex justify-center items-center font-mono text-xs text-[var(--text-muted)] border border-dashed border-[var(--border)]">
+              <div className="h-64 sm:h-72 flex justify-center items-center font-mono text-xs text-[var(--text-muted)] border border-dashed border-[var(--border)]">
                 Select a holding from the table to load comparison analytics.
               </div>
             ) : (
-              <div className="relative w-full h-[300px]">
+              <div className="relative w-full h-[260px] sm:h-[300px]">
                 <ResponsiveContainer width="100%" height="100%">
                   <LineChart data={chartData}>
                     <CartesianGrid stroke="#161616" strokeDasharray="3 3" />
@@ -2027,11 +2204,14 @@ export default function Dashboard() {
 
           {/* DETAILED TRANSACTION LOG */}
           {!isMaster && (
-            <div className="border border-[var(--border)] bg-[var(--card-bg)] p-6">
-              <h2 className="text-lg font-bold tracking-tight uppercase font-mono mb-4">
-                {selectedPortfolio} Logged Transactions
-              </h2>
-              <div className="overflow-x-auto">
+            <div className={`border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6 ${mobileActiveTab === 'ACTIONS' ? 'block' : 'hidden xl:block'}`}>
+              <div className="flex items-center justify-between gap-2 mb-4">
+                <h2 className="text-base sm:text-lg font-bold tracking-tight uppercase font-mono">
+                  {selectedPortfolio} Logged Transactions
+                </h2>
+                <span className="sm:hidden text-[10px] font-mono text-[var(--text-muted)]">← Scroll →</span>
+              </div>
+              <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0">
                 <table className="w-full text-left text-xs border-collapse min-w-[600px]">
                   <thead>
                     <tr className="border-b border-[var(--border)] text-[var(--text-muted)] font-mono">
@@ -2081,10 +2261,10 @@ export default function Dashboard() {
         </div>
 
         {/* RIGHT COLUMN: ACTIONS, ALLOCATIONS & ALERTS */}
-        <div className="flex flex-col gap-8">
+        <div className="flex flex-col gap-6 sm:gap-8">
           
           {/* MANAGE PORTFOLIOS & ADD TRANSACTIONS */}
-          <div className="border border-[var(--border)] bg-[var(--card-bg)] p-6">
+          <div className={`border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6 ${mobileActiveTab === 'ACTIONS' ? 'block' : 'hidden xl:block'}`}>
             <h2 className="text-sm font-bold tracking-tight uppercase font-mono mb-4 border-b border-[var(--border)] pb-2">ADD TRANSACTION</h2>
             <form onSubmit={handleAddTransaction} className="flex flex-col gap-4 text-xs">
               <div className="flex flex-col gap-1.5">
@@ -2204,30 +2384,30 @@ export default function Dashboard() {
           </div>
 
           {/* TABBED ADDITIONAL METRICS & ENGINE CONTROL PANEL */}
-          <div className="border border-[var(--border)] bg-[var(--card-bg)] p-6">
+          <div className={`border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6 ${mobileActiveTab === 'ALERTS' || mobileActiveTab === 'CHARTS' ? 'block' : 'hidden xl:block'}`}>
             {/* Tabs selector */}
-            <div className="flex border border-[var(--border)] bg-black text-xs font-mono mb-6">
+            <div className="flex border border-[var(--border)] bg-black text-xs font-mono mb-4 sm:mb-6 overflow-x-auto">
               <button
                 onClick={() => setActiveRightTab('HEALTH')}
-                className={`flex-1 py-2 text-center transition-colors font-bold ${activeRightTab === 'HEALTH' ? 'bg-white text-black font-bold' : 'text-neutral-500 hover:text-white'}`}
+                className={`flex-1 min-w-[65px] py-2 text-center transition-colors font-bold text-[11px] sm:text-xs ${activeRightTab === 'HEALTH' ? 'bg-white text-black font-bold' : 'text-neutral-500 hover:text-white'}`}
               >
                 HEALTH
               </button>
               <button
                 onClick={() => setActiveRightTab('ALERTS')}
-                className={`flex-1 py-2 text-center transition-colors font-bold ${activeRightTab === 'ALERTS' ? 'bg-white text-black font-bold' : 'text-neutral-500 hover:text-white'}`}
+                className={`flex-1 min-w-[65px] py-2 text-center transition-colors font-bold text-[11px] sm:text-xs ${activeRightTab === 'ALERTS' ? 'bg-white text-black font-bold' : 'text-neutral-500 hover:text-white'}`}
               >
                 ALERTS
               </button>
               <button
                 onClick={() => setActiveRightTab('INSIDER')}
-                className={`flex-1 py-2 text-center transition-colors font-bold ${activeRightTab === 'INSIDER' ? 'bg-white text-black font-bold' : 'text-neutral-500 hover:text-white'}`}
+                className={`flex-1 min-w-[65px] py-2 text-center transition-colors font-bold text-[11px] sm:text-xs ${activeRightTab === 'INSIDER' ? 'bg-white text-black font-bold' : 'text-neutral-500 hover:text-white'}`}
               >
                 INSIDER
               </button>
               <button
                 onClick={() => setActiveRightTab('EMAILS')}
-                className={`flex-1 py-2 text-center transition-colors font-bold ${activeRightTab === 'EMAILS' ? 'bg-white text-black font-bold' : 'text-neutral-500 hover:text-white'}`}
+                className={`flex-1 min-w-[65px] py-2 text-center transition-colors font-bold text-[11px] sm:text-xs ${activeRightTab === 'EMAILS' ? 'bg-white text-black font-bold' : 'text-neutral-500 hover:text-white'}`}
               >
                 MAILS
               </button>
@@ -2589,7 +2769,7 @@ export default function Dashboard() {
           </div>
 
           {/* DYNAMIC VOLATILITY & ALERTS ENGINE */}
-          <div className="border border-[var(--border)] bg-[var(--card-bg)] p-6">
+          <div className={`border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6 ${mobileActiveTab === 'ALERTS' ? 'block' : 'hidden xl:block'}`}>
             <div className="flex items-center gap-2 mb-4 border-b border-[var(--border)] pb-2">
               <h2 className="text-sm font-bold tracking-tight uppercase font-mono">MARKET ANOMALY ALERTS</h2>
               {activeAlerts.length > 0 && (
@@ -2622,7 +2802,7 @@ export default function Dashboard() {
           </div>
 
           {/* LATEST PORTFOLIO NEWS FEED */}
-          <div className="border border-[var(--border)] bg-[var(--card-bg)] p-6">
+          <div className={`border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6 ${mobileActiveTab === 'ALERTS' || mobileActiveTab === 'HOLDINGS' ? 'block' : 'hidden xl:block'}`}>
             <h2 className="text-sm font-bold tracking-tight uppercase font-mono mb-4 border-b border-[var(--border)] pb-2">TICKER SPECIFIC NEWS</h2>
             <div className="flex flex-col gap-4 max-h-80 overflow-y-auto">
               {portfolioHoldings.length === 0 ? (
@@ -2645,8 +2825,43 @@ export default function Dashboard() {
                     return <div className="text-xs text-[var(--text-muted)] text-center py-2">No news feeds found.</div>;
                   }
 
-                  // Sort news items by providerPublishTime descending
-                  const sortedNews = [...newsItems].sort((a, b) => b.providerPublishTime - a.providerPublishTime).slice(0, 6);
+                  // Sort news items by publish time descending
+                  const parseNewsEpoch = (timeVal: any): number => {
+                    if (!timeVal) return 0;
+                    if (typeof timeVal === 'number') {
+                      return timeVal < 1e11 ? timeVal * 1000 : timeVal;
+                    }
+                    if (typeof timeVal === 'string') {
+                      const parsed = Date.parse(timeVal);
+                      if (!isNaN(parsed)) return parsed;
+                      const num = Number(timeVal);
+                      if (!isNaN(num)) return num < 1e11 ? num * 1000 : num;
+                    }
+                    return 0;
+                  };
+
+                  const sortedNews = [...newsItems]
+                    .sort((a, b) => parseNewsEpoch(b.providerPublishTime) - parseNewsEpoch(a.providerPublishTime))
+                    .slice(0, 6);
+
+                  const formatNewsTimestamp = (timeVal: any): string => {
+                    const epoch = parseNewsEpoch(timeVal);
+                    if (!epoch) return 'Recent';
+                    const diffMs = Date.now() - epoch;
+                    if (diffMs > 0 && diffMs < 24 * 60 * 60 * 1000) {
+                      const hours = Math.floor(diffMs / (60 * 60 * 1000));
+                      if (hours === 0) {
+                        const mins = Math.max(1, Math.floor(diffMs / (60 * 1000)));
+                        return `${mins}m ago`;
+                      }
+                      return `${hours}h ago`;
+                    }
+                    return new Date(epoch).toLocaleDateString('en-IN', {
+                      day: '2-digit',
+                      month: 'short',
+                      year: 'numeric'
+                    });
+                  };
 
                   return sortedNews.map((n, idx) => (
                     <a
@@ -2659,7 +2874,7 @@ export default function Dashboard() {
                       <div className="flex justify-between items-center">
                         <span className="text-[9px] font-bold font-mono px-1 bg-neutral-800 text-neutral-300">{n.ticker}</span>
                         <span className="text-[9px] text-[var(--text-muted)] font-mono">
-                          {new Date(n.providerPublishTime * 1000).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })}
+                          {formatNewsTimestamp(n.providerPublishTime)}
                         </span>
                       </div>
                       <h4 className="text-xs text-[var(--text-muted)] font-bold group-hover:underline leading-snug line-clamp-2">{n.title}</h4>
@@ -2674,6 +2889,27 @@ export default function Dashboard() {
         </div>
 
       </div>
+
+      {/* MOBILE FLOATING SEARCH ACTION BUTTON */}
+      <div className="xl:hidden fixed bottom-5 right-5 z-40">
+        <button
+          onClick={() => setShowSearchModal(true)}
+          className="bg-[var(--foreground)] text-[var(--background)] p-3.5 rounded-full shadow-2xl flex items-center justify-center border border-[var(--border)] active:scale-95 transition-transform cursor-pointer"
+          title="Search Stocks & Add"
+        >
+          <Search className="w-5 h-5" />
+        </button>
+      </div>
+
+      {/* STOCK SEARCH & QUICK-ADD MODAL */}
+      <StockSearchModal
+        isOpen={showSearchModal}
+        onClose={() => setShowSearchModal(false)}
+        portfolios={portfolios}
+        selectedPortfolio={selectedPortfolio}
+        onAddTransaction={handleQuickAddStockTransaction}
+        theme={theme}
+      />
 
       {/* FOOTER METRICS EXPLANATIONS AND HELP */}
       <footer className="border-t border-[var(--border)] mt-12 pt-6 text-[var(--text-muted)] text-[10px] font-mono flex flex-col md:flex-row justify-between gap-4">

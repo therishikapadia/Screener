@@ -80,10 +80,10 @@ export async function GET(request: Request) {
         else if (sector.toLowerCase().includes('consumer') || sector.toLowerCase().includes('retail')) industryPB = 4.8;
         else if (sector.toLowerCase().includes('health') || sector.toLowerCase().includes('pharm')) industryPB = 5.0;
 
-        // Fetch general Indian news RSS from Economic Times
+        // Fetch general Indian news RSS from Economic Times (live stock market feed)
         let etNews: any[] = [];
         try {
-          const rssRes = await fetch('https://economictimes.indiatimes.com/rssfeedsdefault.cms', { next: { revalidate: 600 } });
+          const rssRes = await fetch('https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms', { next: { revalidate: 600 } });
           const text = await rssRes.text();
           const items = text.match(/<item>([\s\S]*?)<\/item>/g) || [];
           etNews = items.slice(0, 4).map((itemXml: string) => {
@@ -100,7 +100,7 @@ export async function GET(request: Request) {
               title: title,
               publisher: 'Economic Times',
               link: link,
-              providerPublishTime: pubDate ? Math.floor(new Date(pubDate).getTime() / 1000) : Math.floor(Date.now() / 1000),
+              providerPublishTime: pubDate ? new Date(pubDate).toISOString() : new Date().toISOString(),
             };
           });
         } catch (e) {
@@ -121,6 +121,7 @@ export async function GET(request: Request) {
           change: quote.regularMarketChange || 0,
           changePercent: quote.regularMarketChangePercent || 0,
           marketCap: quote.marketCap || 0,
+          regularMarketTime: quote.regularMarketTime ? new Date(quote.regularMarketTime).toISOString() : null,
           fiftyTwoWeekHigh: quote.fiftyTwoWeekHigh || 0,
           fiftyTwoWeekLow: quote.fiftyTwoWeekLow || 0,
           volume: quote.regularMarketVolume || 0,
