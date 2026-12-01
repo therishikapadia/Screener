@@ -15,7 +15,8 @@ const geistMono = Geist_Mono({
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  maximumScale: 1,
+  // Draw under the Android/iOS system bars; layout pads with safe-area insets
+  viewportFit: "cover",
   themeColor: "#000000",
 };
 

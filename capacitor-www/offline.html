@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Screener — offline</title>
+  <style>
+    :root { color-scheme: dark light; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 32px 24px; text-align: center; background: #000; color: #fafafa;
+      font-family: system-ui, -apple-system, Roboto, sans-serif;
+    }
+    @media (prefers-color-scheme: light) { body { background: #f4f4f5; color: #0f172a; } .muted { color: #52525b !important; } button { background: #0f172a !important; color: #fff !important; } }
+    .icon { width: 64px; height: 64px; border-radius: 20px; background: rgba(127,127,127,.15); display: flex; align-items: center; justify-content: center; margin-bottom: 24px; }
+    h1 { font-size: 22px; font-weight: 600; margin-bottom: 8px; }
+    .muted { color: #a1a1aa; font-size: 15px; line-height: 1.5; max-width: 300px; }
+    button { margin-top: 28px; height: 48px; padding: 0 28px; border: 0; border-radius: 16px; background: #fafafa; color: #000; font-size: 15px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="icon" aria-hidden="true">
+    <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h.01"/><path d="M8.5 16.43a5 5 0 0 1 7 0"/><path d="M5 12.86a10 10 0 0 1 5.17-2.69"/><path d="M19 12.86a10 10 0 0 0-2-1.53"/><path d="M2 8.82a15 15 0 0 1 4.18-2.65"/><path d="M22 8.82a15 15 0 0 0-11.29-3.76"/><path d="m2 2 20 20"/></svg>
+  </div>
+  <h1>You're offline</h1>
+  <p class="muted">Screener needs an internet connection for live prices. Check your connection and try again.</p>
+  <button type="button" onclick="location.replace('https://screener-tracker.vercel.app/')">Try again</button>
+  <script>
+    window.addEventListener('online', function () { location.replace('https://screener-tracker.vercel.app/'); });
+  </script>
+</body>
+</html>

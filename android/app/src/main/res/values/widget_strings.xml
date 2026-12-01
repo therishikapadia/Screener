@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_pnl_description">Today\'s P&amp;L for your portfolio</string>
+    <string name="widget_pnl_label">Today\'s P&amp;L</string>
+    <string name="widget_pnl_empty">Open Screener to sync</string>
+</resources>

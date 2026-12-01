@@ -5,11 +5,30 @@ export interface AlertNotificationPayload {
   title: string;
   body: string;
   id?: number;
-  extra?: Record<string, any>;
+  extra?: Record<string, unknown>;
+  /** Stable identity for the event; defaults to title+body */
+  dedupeKey?: string;
 }
 
-// Track sent alerts in current session to prevent notification spam
-const sentAlertKeys = new Set<string>();
+// Track sent alerts to prevent notification spam. Persisted so relaunching the app
+// doesn't re-notify the same events; entries older than 3 days are pruned.
+const STORE_KEY = 'screener_sent_notifications';
+const sentAlertKeys = new Map<string, number>();
+
+function loadSent() {
+  if (typeof window === 'undefined' || sentAlertKeys.size > 0) return;
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORE_KEY) || '{}') as Record<string, number>;
+    const cutoff = Date.now() - 3 * 24 * 60 * 60 * 1000;
+    Object.entries(raw).forEach(([k, t]) => t > cutoff && sentAlertKeys.set(k, t));
+  } catch {}
+}
+
+function saveSent() {
+  try {
+    localStorage.setItem(STORE_KEY, JSON.stringify(Object.fromEntries(sentAlertKeys)));
+  } catch {}
+}
 
 /**
  * Requests permission for notifications across Web and Native Android
@@ -48,16 +67,20 @@ export async function sendAlertNotification({
   body,
   id,
   extra,
+  dedupeKey,
 }: AlertNotificationPayload): Promise<void> {
   if (typeof window === 'undefined') return;
 
-  const alertDedupeKey = `${title}_${body}`;
+  loadSent();
+  const alertDedupeKey = dedupeKey || `${title}_${body}`;
   if (sentAlertKeys.has(alertDedupeKey)) {
-    return; // Already notified in this session
+    return; // Already notified recently
   }
-  sentAlertKeys.add(alertDedupeKey);
+  sentAlertKeys.set(alertDedupeKey, Date.now());
+  saveSent();
 
-  const notifId = id || Math.floor(Math.random() * 1000000) + 1;
+  // Android notification IDs must fit in a 32-bit int
+  const notifId = id || Math.floor(Math.random() * 2_000_000_000) + 1;
 
   try {
     if (Capacitor.isNativePlatform()) {

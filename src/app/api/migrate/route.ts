@@ -52,6 +52,16 @@ export async function GET() {
       )
     `;
 
+    // 5. Create user_watchlist table (also created lazily by /api/watchlist)
+    await sql`
+      CREATE TABLE IF NOT EXISTS user_watchlist (
+        user_id INTEGER NOT NULL,
+        ticker VARCHAR(20) NOT NULL,
+        added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (user_id, ticker)
+      )
+    `;
+
     return NextResponse.json({ success: true, message: 'Migrations applied successfully' });
   } catch (error: any) {
     console.error('Migration error:', error);

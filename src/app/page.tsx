@@ -8,17 +8,9 @@ import {
   FileCode, 
   TrendingUp, 
   AlertCircle, 
-  Layers, 
-  ChevronRight,
-  ChevronDown, 
-  X, 
+  X,
   Settings, 
-  HelpCircle,
   FolderPlus,
-  ArrowUpRight,
-  ArrowDownRight,
-  Sparkles,
-  Lock,
   User,
   LogOut,
   Database,
@@ -32,8 +24,7 @@ import {
   Activity,
   Copy,
   Check,
-  Search,
-  PieChart
+  Search
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -45,9 +36,22 @@ import {
   Legend,
   CartesianGrid
 } from 'recharts';
-import { calculateFactorScore, calculateActionIndicator } from '../lib/stock-analysis';
+import { calculateActionIndicator } from '../lib/stock-analysis';
+import { signalFor, LABEL_META, type SignalsResponse } from '../lib/signals/present';
 import { StockSearchModal } from '../components/StockSearchModal';
 import { requestNotificationPermission, sendAlertNotification } from '../lib/notifications';
+import { MobileApp } from '../components/mobile/MobileApp';
+import { Button, Field, Segmented, inputClass } from '../components/mobile/ui';
+import { onAppResume, syncSystemBars, clearWidget, updateWidget } from '../lib/native';
+import { adjustForSplits, sortTx, type AdjustedTx, type MarketData } from '../lib/portfolio-math';
+import { AppLock } from '../components/mobile/AppLock';
+import { Logo } from '../components/Logo';
+
+// Default to NSE when a bare symbol like "RELIANCE" is entered
+const normalizeTicker = (raw: string) => {
+  const t = raw.trim().toUpperCase();
+  return !t.includes('.') && /^[A-Z0-9&-]+$/.test(t) && !t.startsWith('^') ? `${t}.NS` : t;
+};
 
 // Types
 interface Transaction {
@@ -98,7 +102,7 @@ interface StockQuote {
 }
 
 const DEFAULT_METRIC_OPTIONS = [
-  { key: 'expectedReturn', label: 'Expected Return Score' },
+  { key: 'signal', label: 'Momentum Signal' },
   { key: 'buySellSuggestion', label: 'Valuation & Action' },
   { key: 'pbRatio', label: 'P/B Ratio' },
   { key: 'industryPb', label: 'Industry P/B' },
@@ -110,6 +114,46 @@ const DEFAULT_METRIC_OPTIONS = [
   { key: 'debtToEquity', label: 'Debt/Equity' },
   { key: 'profitMargin', label: 'Profit Margin (%)' }
 ];
+
+const getSectorPe = (sec?: string | null): number => {
+  if (!sec) return 25;
+  const s = sec.toLowerCase();
+  if (s.includes('tech') || s.includes('software')) return 35;
+  if (s.includes('consumer') || s.includes('retail')) return 28;
+  if (s.includes('health') || s.includes('pharm') || s.includes('biotech')) return 25;
+  if (s.includes('finance') || s.includes('bank') || s.includes('insurance')) return 15;
+  if (s.includes('energy') || s.includes('oil') || s.includes('gas')) return 12;
+  if (s.includes('utility') || s.includes('utilities')) return 15;
+  if (s.includes('industrial') || s.includes('manufacturing')) return 20;
+  return 20;
+};
+
+const EMPTY_QUOTE = { price: 0, changePercent: 0, sector: 'N/A', industry: 'N/A', pbRatio: null, industryPb: null, roce: null, roc: null, beta: null, marketCap: 0 };
+
+/** Valuation model inputs/outputs for one symbol (used by holdings and the watchlist) */
+function analyzeQuote(ticker: string, rawQuote: StockQuote | undefined, customFairValue: number | undefined) {
+  const quote: StockQuote = rawQuote || ({ ...EMPTY_QUOTE, symbol: ticker, name: ticker } as unknown as StockQuote);
+  const currentPrice = quote.price || 0;
+  const financialsInput = {
+    currentPrice,
+    eps: quote.eps,
+    peRatio: quote.peRatio,
+    sectorPe: getSectorPe(quote.sector),
+    roce: quote.roce,
+    growthRate: quote.revenueGrowth || quote.earningsGrowth,
+    debtToEquity: quote.debtToEquity != null ? quote.debtToEquity / 100 : null, // Convert % to ratio (e.g. 40% -> 0.4)
+    dma50: quote.fiftyDayAverage || currentPrice,
+    customFairValue: customFairValue !== undefined ? customFairValue : null
+  };
+  const indicator = calculateActionIndicator(financialsInput);
+  return {
+    quote,
+    currentPrice,
+    fairValue: indicator.fairValue,
+    marginOfSafety: indicator.marginOfSafety,
+    action: indicator.action,
+  };
+}
 
 export default function Dashboard() {
   // Theme State
@@ -139,7 +183,7 @@ export default function Dashboard() {
   
   // Custom Visible Metrics Toggles
   const [visibleMetrics, setVisibleMetrics] = useState<string[]>([
-    'expectedReturn', 'buySellSuggestion', 'pbRatio', 'industryPb', 'roce', 'roc', 'beta'
+    'signal', 'buySellSuggestion', 'pbRatio', 'industryPb', 'roce', 'roc', 'beta'
   ]);
   const [showMetricConfig, setShowMetricConfig] = useState<boolean>(false);
   const metricDropdownRef = useRef<HTMLDivElement>(null);
@@ -183,7 +227,7 @@ export default function Dashboard() {
     quantity: 90,
     avgCost: 100,
     price: 100,
-    expectedReturn: 130,
+    signal: 130,
     buySellSuggestion: 150,
     pbRatio: 90,
     industryPb: 90,
@@ -226,9 +270,18 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Dynamic search modal & mobile navigation state
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+
+  // Watchlist & market history (splits, dividends, closes for analytics)
+  const [watchlist, setWatchlist] = useState<string[]>([]);
+  const [marketData, setMarketData] = useState<MarketData>({});
+  const [benchmarkCloses, setBenchmarkCloses] = useState<[string, number][]>([]);
+  const [marketLoading, setMarketLoading] = useState(false);
+  const [signals, setSignals] = useState<SignalsResponse | null>(null);
+  const [signalsLoading, setSignalsLoading] = useState(false);
+
+  // Stock search modal (shared by desktop and mobile)
   const [showSearchModal, setShowSearchModal] = useState(false);
-  const [mobileActiveTab, setMobileActiveTab] = useState<'HOLDINGS' | 'CHARTS' | 'ALERTS' | 'ACTIONS'>('HOLDINGS');
 
   // Chart & Benchmarking State
   const [chartTicker, setChartTicker] = useState<string>('^NSEI'); // Default to Nifty 50 benchmark
@@ -246,15 +299,17 @@ export default function Dashboard() {
     localStorage.setItem('screener_theme', nextTheme);
   };
 
-  // Sync theme with HTML body
+  // Restore saved theme once on mount
   useEffect(() => {
     const savedTheme = localStorage.getItem('screener_theme') as 'dark' | 'light' | null;
-    if (savedTheme) {
-      setTheme(savedTheme);
-      document.body.className = savedTheme;
-    } else {
-      document.body.className = 'dark';
-    }
+    if (savedTheme === 'dark' || savedTheme === 'light') setTheme(savedTheme);
+  }, []);
+
+  // Apply theme to <body>, browser chrome and Android system bars
+  useEffect(() => {
+    document.body.className = theme;
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'dark' ? '#000000' : '#f4f4f5');
+    syncSystemBars(theme);
   }, [theme]);
 
   // 1. Initial Session Check on mount
@@ -277,7 +332,10 @@ export default function Dashboard() {
     const savedMetrics = localStorage.getItem('screener_visible_metrics');
     if (savedMetrics) {
       try {
-        setVisibleMetrics(JSON.parse(savedMetrics));
+        const valid = new Set(DEFAULT_METRIC_OPTIONS.map((m) => m.key));
+        // 'expectedReturn' was replaced by the momentum signal column
+        const parsed = (JSON.parse(savedMetrics) as string[]).map((k) => (k === 'expectedReturn' ? 'signal' : k)).filter((k) => valid.has(k));
+        setVisibleMetrics(Array.from(new Set(parsed)));
       } catch (e) {}
     }
 
@@ -322,16 +380,16 @@ export default function Dashboard() {
 
 
 
-  const handleAddAlert = async (e: React.FormEvent) => {
+  const handleAddAlert = async (e: React.FormEvent): Promise<boolean> => {
     e.preventDefault();
-    if (!alertTicker || !alertPrice) return;
+    if (!alertTicker || !alertPrice) return false;
     try {
       setLoading(true);
       const res = await fetch('/api/alerts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ticker: alertTicker.trim().toUpperCase(),
+          ticker: normalizeTicker(alertTicker),
           targetPrice: parseFloat(alertPrice),
           condition: alertCondition
         })
@@ -341,14 +399,15 @@ export default function Dashboard() {
         setAlertTicker('');
         setAlertPrice('');
         fetchAlertsAndInsider();
-      } else {
-        alert(json.error || 'Failed to save alert');
+        return true;
       }
+      alert(json.error || 'Failed to save alert');
     } catch (err) {
       console.error(err);
     } finally {
       setLoading(false);
     }
+    return false;
   };
 
   const handleDeleteAlert = async (id: string) => {
@@ -368,9 +427,9 @@ export default function Dashboard() {
     }
   };
 
-  const handleSaveFairValue = async (e: React.FormEvent) => {
+  const handleSaveFairValue = async (e: React.FormEvent): Promise<boolean> => {
     e.preventDefault();
-    if (!fvOverrideTicker) return;
+    if (!fvOverrideTicker) return false;
     try {
       setLoading(true);
       const res = await fetch('/api/alerts', {
@@ -378,7 +437,7 @@ export default function Dashboard() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           type: 'FAIR_VALUE',
-          ticker: fvOverrideTicker.trim().toUpperCase(),
+          ticker: normalizeTicker(fvOverrideTicker),
           fairValue: fvOverrideValue ? parseFloat(fvOverrideValue) : null
         })
       });
@@ -387,12 +446,15 @@ export default function Dashboard() {
         setFvOverrideTicker('');
         setFvOverrideValue('');
         fetchAlertsAndInsider();
+        return true;
       }
+      alert(json.error || 'Failed to save fair value');
     } catch (err) {
       console.error(err);
     } finally {
       setLoading(false);
     }
+    return false;
   };
 
   const handleTriggerAlertCheck = async () => {
@@ -553,11 +615,14 @@ export default function Dashboard() {
       const response = await fetch(`/api/stocks?symbols=${symbolsToFetch.join(',')}`);
       const json = await response.json();
       if (json.success && json.data) {
-        const newData = { ...stockData };
-        json.data.forEach((quote: StockQuote) => {
-          newData[quote.symbol] = quote;
+        setStockData((prev) => {
+          const newData = { ...prev };
+          json.data.forEach((quote: StockQuote) => {
+            newData[quote.symbol] = quote;
+          });
+          return newData;
         });
-        setStockData(newData);
+        setLastUpdated(new Date());
       } else {
         setError(json.error || 'Failed to fetch stock quotes');
       }
@@ -568,12 +633,116 @@ export default function Dashboard() {
     }
   };
 
-  // Auto-fetch stock data when symbols change
+  // Symbols needing live quotes: holdings + watchlist
+  const quoteSymbols = useMemo(
+    () => Array.from(new Set([...activeSymbols, ...watchlist])).sort(),
+    [activeSymbols, watchlist]
+  );
+  const quoteKey = quoteSymbols.join(',');
+
+  // Auto-fetch stock data when the symbol set changes
   useEffect(() => {
-    if (activeSymbols.length > 0) {
-      fetchStockData(activeSymbols);
+    if (quoteSymbols.length > 0) {
+      fetchStockData(quoteSymbols);
     }
-  }, [activeSymbols.length]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [quoteKey]);
+
+  // Market history (closes, dividends, splits) since the first trade, for analytics
+  const firstTradeDate = useMemo(() => {
+    let min = '';
+    Object.values(portfolios).forEach((list) => list.forEach((t) => {
+      const d = String(t.date || '').slice(0, 10);
+      if (d && (!min || d < min)) min = d;
+    }));
+    return min;
+  }, [portfolios]);
+  const activeKey = [...activeSymbols].sort().join(',');
+
+  const fetchMarketHistory = async () => {
+    if (!activeKey) {
+      setMarketData({});
+      setBenchmarkCloses([]);
+      return;
+    }
+    setMarketLoading(true);
+    try {
+      const res = await fetch(`/api/market-history?symbols=${encodeURIComponent(activeKey)}&from=${firstTradeDate}`);
+      const json = await res.json();
+      if (json.success) {
+        setMarketData(json.symbols || {});
+        setBenchmarkCloses(json.benchmark || []);
+      }
+    } catch (err) {
+      console.error('Failed to load market history', err);
+    } finally {
+      setMarketLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (currentUser) fetchMarketHistory();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser, activeKey, firstTradeDate]);
+
+  // Momentum signals (universe snapshot + any held/watched stocks outside it)
+  const fetchSignals = async (attempt = 0) => {
+    setSignalsLoading(true);
+    try {
+      const res = await fetch(`/api/signals?symbols=${encodeURIComponent(quoteKey)}`);
+      const json = await res.json();
+      if (json.success && json.pending && attempt < 3) {
+        setTimeout(() => fetchSignals(attempt + 1), 20000);
+        return;
+      }
+      if (json.success && json.rows) setSignals(json as SignalsResponse);
+    } catch (err) {
+      console.error('Failed to load signals', err);
+    } finally {
+      setSignalsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (currentUser) fetchSignals();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser, quoteKey]);
+
+  // Watchlist
+  const fetchWatchlist = async () => {
+    try {
+      const res = await fetch('/api/watchlist');
+      const json = await res.json();
+      if (json.success) setWatchlist(json.tickers || []);
+    } catch (err) {
+      console.error('Failed to load watchlist', err);
+    }
+  };
+
+  useEffect(() => {
+    if (currentUser) fetchWatchlist();
+  }, [currentUser]);
+
+  const toggleWatch = async (rawTicker: string) => {
+    const ticker = normalizeTicker(rawTicker);
+    const watching = watchlist.includes(ticker);
+    // Optimistic update, rolled back on failure
+    setWatchlist((prev) => (watching ? prev.filter((t) => t !== ticker) : [...prev, ticker]));
+    try {
+      const res = watching
+        ? await fetch(`/api/watchlist?ticker=${encodeURIComponent(ticker)}`, { method: 'DELETE' })
+        : await fetch('/api/watchlist', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ticker }),
+          });
+      const json = await res.json();
+      if (!json.success) throw new Error(json.error || 'Watchlist update failed');
+    } catch (err) {
+      setWatchlist((prev) => (watching ? [...prev, ticker] : prev.filter((t) => t !== ticker)));
+      alert((err as Error).message);
+    }
+  };
 
   // Fetch historical chart data for benchmark
   const fetchChartData = async (ticker: string, range: string) => {
@@ -632,6 +801,10 @@ export default function Dashboard() {
   const handleLogout = async () => {
     try {
       await fetch('/api/auth/logout', { method: 'POST' });
+      clearWidget();
+      setWatchlist([]);
+      setMarketData({});
+      setSignals(null);
       setCurrentUser(null);
       setPortfolios({});
       setSelectedPortfolio('MASTER_ROLLUP');
@@ -667,21 +840,22 @@ export default function Dashboard() {
   };
 
   // Add transaction directly to Cloud Database
-  const handleAddTransaction = async (e: React.FormEvent) => {
+  const handleAddTransaction = async (e: React.FormEvent): Promise<boolean> => {
     e.preventDefault();
-    if (!tickerInput || !qtyInput || !priceInput) return;
-
-    let formattedTicker = tickerInput.trim().toUpperCase();
-    if (!formattedTicker.includes('.') && /^[A-Z]+$/.test(formattedTicker)) {
-      formattedTicker = `${formattedTicker}.NS`; // Append NSE by default
+    if (!tickerInput || !qtyInput || !priceInput) return false;
+    if (!targetPortfolio) {
+      alert('Choose a portfolio first');
+      return false;
     }
+
+    const formattedTicker = normalizeTicker(tickerInput);
 
     const qty = parseFloat(qtyInput);
     const price = parseFloat(priceInput);
-    
+
     if (isNaN(qty) || qty <= 0 || isNaN(price) || price <= 0) {
       alert('Invalid quantity or price');
-      return;
+      return false;
     }
 
     try {
@@ -706,14 +880,15 @@ export default function Dashboard() {
         setTickerInput('');
         setQtyInput('');
         setPriceInput('');
-      } else {
-        alert(json.error || 'Failed to record transaction');
+        return true;
       }
+      alert(json.error || 'Failed to record transaction');
     } catch (err) {
       console.error('Error logging transaction', err);
     } finally {
       setLoading(false);
     }
+    return false;
   };
 
   // Quick Add Transaction directly from Search Modal
@@ -832,7 +1007,7 @@ export default function Dashboard() {
   };
 
   // Bulk JSON transaction import
-  const handleJsonImport = async (e: React.FormEvent) => {
+  const handleJsonImport = async (e: React.FormEvent): Promise<boolean> => {
     e.preventDefault();
     setJsonError(null);
     try {
@@ -887,14 +1062,15 @@ export default function Dashboard() {
         setShowJsonImport(false);
         setJsonText('');
         alert(`Successfully synchronized ${parsed.length} items to database cloud`);
-      } else {
-        setJsonError(json.error || 'Server bulk sync failed');
+        return true;
       }
+      setJsonError(json.error || 'Server bulk sync failed');
     } catch (err: any) {
       setJsonError(err.message || 'Invalid JSON syntax');
     } finally {
       setLoading(false);
     }
+    return false;
   };
 
   const toggleMetric = (key: string) => {
@@ -908,15 +1084,27 @@ export default function Dashboard() {
     localStorage.setItem('screener_visible_metrics', JSON.stringify(updated));
   };
 
+  // Transactions restated for splits/bonuses (identity until market history loads)
+  const adjustedPortfolios = useMemo(() => {
+    const out: { [name: string]: AdjustedTx[] } = {};
+    Object.entries(portfolios).forEach(([name, list]) => {
+      out[name] = sortTx(adjustForSplits(list.map((t) => ({ ...t, portfolio: name })), marketData));
+    });
+    return out;
+  }, [portfolios, marketData]);
+
+  const allAdjustedTx = useMemo(() => sortTx(Object.values(adjustedPortfolios).flat()), [adjustedPortfolios]);
+
+  const scopeTx = useMemo(
+    () => (isMaster ? allAdjustedTx : adjustedPortfolios[selectedPortfolio] || []),
+    [isMaster, allAdjustedTx, adjustedPortfolios, selectedPortfolio]
+  );
+
   // Calculate holdings rollup per portfolio or globally
   const portfolioHoldings = useMemo(() => {
-    const transactionsToProcess = isMaster
-      ? Object.values(portfolios).flat()
-      : portfolios[selectedPortfolio] || [];
-
     const holdingsMap: { [ticker: string]: { qty: number; spend: number; totalSoldIncome: number; totalSoldCost: number } } = {};
     
-    transactionsToProcess.forEach((t) => {
+    scopeTx.forEach((t) => {
       if (!holdingsMap[t.ticker]) {
         holdingsMap[t.ticker] = { qty: 0, spend: 0, totalSoldIncome: 0, totalSoldCost: 0 };
       }
@@ -940,8 +1128,8 @@ export default function Dashboard() {
 
     return Object.entries(holdingsMap)
       .map(([ticker, metrics]) => {
-        const quote = stockData[ticker] || { price: 0, changePercent: 0, name: ticker, sector: 'N/A', industry: 'N/A', pbRatio: null, industryPb: null, roce: null, roc: null, beta: null, marketCap: 0 };
-        const currentPrice = quote.price || 0;
+        const analysis = analyzeQuote(ticker, stockData[ticker], customFairValues[ticker]);
+        const currentPrice = analysis.currentPrice;
         const avgCost = metrics.qty > 0 ? (metrics.spend / metrics.qty) : 0;
         const currentValue = metrics.qty * currentPrice;
         const totalCost = metrics.qty * avgCost;
@@ -950,59 +1138,37 @@ export default function Dashboard() {
         const unrealizedReturn = totalCost > 0 ? (unrealizedPl / totalCost) * 100 : 0;
         const realizedPl = metrics.totalSoldIncome - metrics.totalSoldCost;
 
-        // Calculate factor score and action indicator using the new modular model
-        const getSectorPe = (sec?: string | null): number => {
-          if (!sec) return 25;
-          const s = sec.toLowerCase();
-          if (s.includes('tech') || s.includes('software')) return 35;
-          if (s.includes('consumer') || s.includes('retail')) return 28;
-          if (s.includes('health') || s.includes('pharm') || s.includes('biotech')) return 25;
-          if (s.includes('finance') || s.includes('bank') || s.includes('insurance')) return 15;
-          if (s.includes('energy') || s.includes('oil') || s.includes('gas')) return 12;
-          if (s.includes('utility') || s.includes('utilities')) return 15;
-          if (s.includes('industrial') || s.includes('manufacturing')) return 20;
-          return 20;
-        };
-
-        const financialsInput = {
-          currentPrice,
-          eps: quote.eps,
-          peRatio: quote.peRatio,
-          sectorPe: getSectorPe(quote.sector),
-          roce: quote.roce,
-          growthRate: quote.revenueGrowth || quote.earningsGrowth,
-          debtToEquity: quote.debtToEquity != null ? quote.debtToEquity / 100 : null, // Convert % to ratio (e.g. 40% -> 0.4)
-          dma50: quote.fiftyDayAverage || currentPrice,
-          customFairValue: customFairValues[ticker] !== undefined ? customFairValues[ticker] : null
-        };
-
-        const factorScoreResult = calculateFactorScore(financialsInput);
-        const actionIndicatorResult = calculateActionIndicator(financialsInput);
-
-        const expectedReturnScore = factorScoreResult.compositeScore;
-        const fairValue = actionIndicatorResult.fairValue;
-        const marginOfSafety = actionIndicatorResult.marginOfSafety;
-        const action = actionIndicatorResult.action;
-
         return {
+          ...analysis,
           ticker,
           quantity: metrics.qty,
           avgCost,
-          currentPrice,
           currentValue,
           totalCost,
           unrealizedPl,
           unrealizedReturn,
           realizedPl,
-          quote,
-          expectedReturnScore,
-          fairValue,
-          marginOfSafety,
-          action
         };
       })
       .filter((h) => h.quantity > 0 || h.realizedPl !== 0);
-  }, [portfolios, selectedPortfolio, stockData, isMaster, customFairValues]);
+  }, [scopeTx, stockData, customFairValues]);
+
+  // Watchlist rows share the holding shape (zero position) so the same UI can render them
+  const watchItems = useMemo(
+    () =>
+      watchlist.map((ticker) => ({
+        ...analyzeQuote(ticker, stockData[ticker], customFairValues[ticker]),
+        ticker,
+        quantity: 0,
+        avgCost: 0,
+        currentValue: 0,
+        totalCost: 0,
+        unrealizedPl: 0,
+        unrealizedReturn: 0,
+        realizedPl: 0,
+      })),
+    [watchlist, stockData, customFairValues]
+  );
 
   // Sorted Holdings
   const sortedHoldings = useMemo(() => {
@@ -1019,8 +1185,9 @@ export default function Dashboard() {
       else if (sortBy === 'price') { valA = a.currentPrice; valB = b.currentPrice; }
       else if (sortBy === 'unrealizedPl') { valA = a.unrealizedPl; valB = b.unrealizedPl; }
       else if (sortBy === 'currentValue') { valA = a.currentValue; valB = b.currentValue; }
-      else if (sortBy === 'expectedReturn') { valA = a.expectedReturnScore; valB = b.expectedReturnScore; }
+      else if (sortBy === 'signal') { valA = signalFor(signals, a.ticker)?.score ?? -1; valB = signalFor(signals, b.ticker)?.score ?? -1; }
       else if (sortBy === 'buySellSuggestion') { valA = a.marginOfSafety; valB = b.marginOfSafety; }
+      else if (sortBy === 'dayChange') { valA = a.quote.changePercent ?? 0; valB = b.quote.changePercent ?? 0; }
       else {
         const key = sortBy as keyof typeof a.quote;
         valA = a.quote[key] !== undefined && a.quote[key] !== null ? a.quote[key] : -999999;
@@ -1036,7 +1203,7 @@ export default function Dashboard() {
         return sortOrder === 'asc' ? valA - valB : valB - valA;
       }
     });
-  }, [portfolioHoldings, sortBy, sortOrder]);
+  }, [portfolioHoldings, sortBy, sortOrder, signals]);
 
   // Aggregate Portfolio Totals
   const totals = useMemo(() => {
@@ -1235,6 +1402,44 @@ export default function Dashboard() {
     return alerts;
   }, [portfolioHoldings]);
 
+  // Home-screen widget: today's P&L across ALL portfolios (independent of the selected one)
+  useEffect(() => {
+    if (!currentUser || Object.keys(stockData).length === 0) return;
+    const qty: Record<string, number> = {};
+    const cost: Record<string, number> = {};
+    allAdjustedTx.forEach((t) => {
+      const q = qty[t.ticker] || 0;
+      if (t.type === 'BUY') {
+        qty[t.ticker] = q + t.quantity;
+        cost[t.ticker] = (cost[t.ticker] || 0) + t.quantity * t.price;
+      } else {
+        const sell = Math.min(q, t.quantity);
+        const avg = q > 0 ? (cost[t.ticker] || 0) / q : 0;
+        qty[t.ticker] = q - sell;
+        cost[t.ticker] = (cost[t.ticker] || 0) - sell * avg;
+      }
+    });
+    let value = 0, invested = 0, todayPl = 0;
+    for (const [ticker, q] of Object.entries(qty)) {
+      const quote = stockData[ticker];
+      if (q <= 0 || !quote?.price) continue;
+      value += q * quote.price;
+      invested += cost[ticker] || 0;
+      todayPl += q * (quote.change || 0);
+    }
+    if (value <= 0) return;
+    const prev = value - todayPl;
+    updateWidget({
+      value,
+      todayPl,
+      todayPct: prev > 0 ? (todayPl / prev) * 100 : 0,
+      totalPl: value - invested,
+      totalPct: invested > 0 ? ((value - invested) / invested) * 100 : 0,
+      portfolio: 'All portfolios',
+      updatedAt: Date.now(),
+    });
+  }, [currentUser, allAdjustedTx, stockData]);
+
   // Request notification permissions once user logs in
   useEffect(() => {
     if (currentUser) {
@@ -1242,108 +1447,101 @@ export default function Dashboard() {
     }
   }, [currentUser]);
 
-  // Fire native/web notifications when active anomalies or price targets trigger
+  // Fire native/web notifications when active anomalies trigger.
+  // Keyed per symbol+signal+day so price refreshes don't re-notify the same event.
   useEffect(() => {
-    if (activeAlerts.length > 0) {
-      activeAlerts.forEach((alert) => {
-        sendAlertNotification({
-          title: `⚠️ Market Alert: ${alert.symbol}`,
-          body: `${alert.type}: ${alert.desc}`,
-        });
+    activeAlerts.forEach((alert) => {
+      sendAlertNotification({
+        title: `⚠️ Market Alert: ${alert.symbol}`,
+        body: `${alert.type}: ${alert.desc}`,
+        dedupeKey: `${alert.symbol}|${alert.type}|${alert.date}`,
       });
-    }
+    });
   }, [activeAlerts]);
+
+  // Refresh quotes when the user returns to the app/tab
+  const activeSymbolsRef = useRef(quoteSymbols);
+  useEffect(() => {
+    activeSymbolsRef.current = quoteSymbols;
+  }, [quoteSymbols]);
+  useEffect(() => {
+    if (!currentUser) return;
+    return onAppResume(() => {
+      if (activeSymbolsRef.current.length > 0) fetchStockData(activeSymbolsRef.current);
+    });
+  }, [currentUser]);
 
   // Loading Session Screen
   if (sessionLoading) {
     return (
-      <div className="flex flex-col min-h-screen bg-[var(--background)] text-[var(--foreground)] justify-center items-center font-mono text-xs gap-3">
-        <RefreshCw className="w-5 h-5 animate-spin text-[var(--text-muted)]" />
-        <span>Verifying terminal connection...</span>
+      <div className="flex flex-col min-h-dvh bg-[var(--app-bg)] text-[var(--text-2)] justify-center items-center gap-3 text-sm">
+        <RefreshCw className="w-6 h-6 animate-spin" />
+        <span>Loading your portfolio…</span>
       </div>
     );
   }
 
   // Auth Screen (Shown only when unauthenticated)
   if (!currentUser) {
+    const isLogin = authMode === 'LOGIN';
     return (
-      <div className="flex flex-col min-h-screen bg-[var(--background)] text-[var(--foreground)] justify-center items-center px-4 selection:bg-neutral-800">
-        <div className="w-full max-w-md border border-[var(--border)] bg-[var(--card-bg)] p-8 shadow-2xl animate-in fade-in-50 duration-300">
-          
-          <div className="flex justify-center items-center gap-2 mb-6">
-            <span className="text-xl font-bold tracking-tighter uppercase font-mono">Screener Cloud Terminal</span>
-            <span className="text-[10px] px-1.5 py-0.5 border border-[var(--border)] text-[var(--text-muted)] font-mono">v1.2</span>
-          </div>
+      <div className="min-h-dvh flex flex-col justify-center bg-[var(--app-bg)] text-[var(--text-1)] px-5 pt-[calc(var(--sat)+40px)] pb-[calc(var(--sab)+40px)]">
+        <div className="w-full max-w-sm mx-auto anim-rise">
+          <Logo size={60} className="rounded-[18px] mb-6" />
+          <h1 className="text-[28px] font-semibold tracking-tight">
+            {isLogin ? 'Welcome back' : 'Create your account'}
+          </h1>
+          <p className="text-[15px] text-[var(--text-2)] mt-1 mb-8">
+            Track Indian stock portfolios, P&amp;L and price alerts in one place.
+          </p>
 
-          <div className="flex border border-[var(--border)] bg-black mb-6 text-xs font-mono">
-            <button
-              onClick={() => { setAuthMode('LOGIN'); setAuthError(null); }}
-              className={`flex-1 py-3 text-center transition-colors font-bold ${authMode === 'LOGIN' ? 'bg-white text-black' : 'text-neutral-500 hover:text-white'}`}
-            >
-              LOG IN
-            </button>
-            <button
-              onClick={() => { setAuthMode('SIGNUP'); setAuthError(null); }}
-              className={`flex-1 py-3 text-center transition-colors font-bold ${authMode === 'SIGNUP' ? 'bg-white text-black' : 'text-neutral-500 hover:text-white'}`}
-            >
-              CREATE KEY
-            </button>
-          </div>
+          <Segmented
+            value={authMode}
+            onChange={(m) => { setAuthMode(m); setAuthError(null); }}
+            options={[
+              { value: 'LOGIN', label: 'Log in' },
+              { value: 'SIGNUP', label: 'Sign up' },
+            ]}
+            className="mb-6"
+          />
 
           {authError && (
-            <div className="border border-red-950 bg-red-950/20 text-red-500 p-3 mb-4 text-[11px] font-mono flex items-center gap-2">
-              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <div role="alert" className="flex items-start gap-2 rounded-2xl bg-[var(--loss-soft)] text-[var(--loss)] px-4 py-3 mb-4 text-sm">
+              <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
               <span>{authError}</span>
             </div>
           )}
 
-          <form onSubmit={handleAuthSubmit} className="flex flex-col gap-4 text-xs font-mono">
-            <div className="flex flex-col gap-1.5">
-              <label className="text-[var(--text-muted)]">USERNAME</label>
-              <div className="relative">
-                <User className="absolute left-3 top-3 w-4 h-4 text-neutral-600" />
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. alpha_trader"
-                  value={usernameInput}
-                  onChange={(e) => setUsernameInput(e.target.value)}
-                  className="w-full bg-black border border-[var(--border)] pl-9 pr-3 py-2.5 text-white focus:outline-none focus:border-white rounded-none placeholder-neutral-700"
-                />
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <label className="text-[var(--text-muted)]">PASSPHRASE</label>
-              <div className="relative">
-                <Lock className="absolute left-3 top-3 w-4 h-4 text-neutral-600" />
-                <input
-                  type="password"
-                  required
-                  placeholder="Minimum 6 characters"
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  className="w-full bg-black border border-[var(--border)] pl-9 pr-3 py-2.5 text-white focus:outline-none focus:border-white rounded-none placeholder-neutral-700"
-                />
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={authLoading}
-              className="w-full bg-[var(--foreground)] text-[var(--background)] hover:opacity-90 transition-colors py-3 mt-2 font-bold uppercase tracking-tight flex items-center justify-center gap-2 cursor-pointer"
-            >
-              {authLoading ? (
-                <RefreshCw className="w-4 h-4 animate-spin" />
-              ) : (
-                <span>INITIALIZE TERMINAL</span>
-              )}
-            </button>
+          <form onSubmit={handleAuthSubmit} className="flex flex-col gap-4">
+            <Field label="Username">
+              <input
+                type="text"
+                required
+                autoComplete="username"
+                autoCapitalize="off"
+                autoCorrect="off"
+                placeholder="e.g. alpha_trader"
+                value={usernameInput}
+                onChange={(e) => setUsernameInput(e.target.value)}
+                className={inputClass}
+              />
+            </Field>
+            <Field label="Password" hint={isLogin ? undefined : 'At least 6 characters'}>
+              <input
+                type="password"
+                required
+                minLength={isLogin ? undefined : 6}
+                autoComplete={isLogin ? 'current-password' : 'new-password'}
+                placeholder="••••••••"
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                className={inputClass}
+              />
+            </Field>
+            <Button type="submit" disabled={authLoading} className="w-full mt-2">
+              {authLoading ? <RefreshCw className="w-5 h-5 animate-spin" /> : isLogin ? 'Log in' : 'Create account'}
+            </Button>
           </form>
-
-          <div className="mt-8 pt-4 border-t border-[var(--border)] text-center text-[10px] text-[var(--text-muted)] uppercase font-mono">
-            Powered by Neon Cloud PostgreSQL Serverless
-          </div>
         </div>
       </div>
     );
@@ -1351,7 +1549,7 @@ export default function Dashboard() {
 
   // Authenticated Dashboard Layout
   return (
-    <div className="flex flex-col min-h-screen bg-[var(--background)] text-[var(--foreground)] px-3 sm:px-6 md:px-8 py-4 sm:py-6 selection:bg-neutral-800 transition-colors duration-200">
+    <div className="flex flex-col min-h-screen bg-[var(--background)] text-[var(--foreground)] xl:px-8 xl:py-6 selection:bg-neutral-800 transition-colors duration-200">
       
       {/* LOCALSTORAGE MIGRATION DIALOG */}
       {showMigrationModal && (
@@ -1396,6 +1594,117 @@ export default function Dashboard() {
           </div>
         </div>
       )}
+
+      <AppLock onLogout={handleLogout} />
+
+      {/* MOBILE EXPERIENCE (< xl) */}
+      <MobileApp
+        username={currentUser.username}
+        theme={theme}
+        toggleTheme={toggleTheme}
+        onLogout={handleLogout}
+        portfolios={portfolios}
+        selectedPortfolio={selectedPortfolio}
+        setSelectedPortfolio={setSelectedPortfolio}
+        onCreatePortfolio={handleCreatePortfolio}
+        onDeletePortfolio={handleDeletePortfolio}
+        holdings={sortedHoldings}
+        watchItems={watchItems}
+        watchlist={watchlist}
+        onToggleWatch={toggleWatch}
+        scopeTx={scopeTx}
+        allPortfoliosHoldingsTickers={activeSymbols}
+        marketData={marketData}
+        benchmarkCloses={benchmarkCloses}
+        marketLoading={marketLoading}
+        signals={signals}
+        signalsLoading={signalsLoading}
+        onRefreshSignals={() => fetchSignals()}
+        totals={totals}
+        loading={loading}
+        lastUpdated={lastUpdated}
+        onRefresh={async () => {
+          await Promise.all([fetchStockData(quoteSymbols), fetchAlertsAndInsider()]);
+        }}
+        sortBy={sortBy}
+        sortOrder={sortOrder}
+        setSort={(key, order) => {
+          setSortBy(key);
+          setSortOrder(order);
+        }}
+        onCopyAll={copyHoldingsToClipboard}
+        copiedAll={copiedAll}
+        onCopySingle={copySingleHolding}
+        copiedTicker={copiedTicker}
+        onQuickAdd={handleQuickAddStockTransaction}
+        chart={{
+          ticker: chartTicker,
+          setTicker: setChartTicker,
+          range: chartRange,
+          setRange: setChartRange,
+          data: chartData,
+          loading: chartLoading,
+        }}
+        anomalies={activeAlerts}
+        alerts={alerts}
+        alertForm={{
+          ticker: alertTicker,
+          setTicker: setAlertTicker,
+          price: alertPrice,
+          setPrice: setAlertPrice,
+          condition: alertCondition,
+          setCondition: setAlertCondition,
+          submit: handleAddAlert,
+        }}
+        onDeleteAlert={handleDeleteAlert}
+        fairValueForm={{
+          ticker: fvOverrideTicker,
+          setTicker: setFvOverrideTicker,
+          value: fvOverrideValue,
+          setValue: setFvOverrideValue,
+          submit: handleSaveFairValue,
+        }}
+        onRunAlertCheck={handleTriggerAlertCheck}
+        txnForm={{
+          targetPortfolio,
+          setTargetPortfolio,
+          ticker: tickerInput,
+          setTicker: setTickerInput,
+          type: transType,
+          setType: setTransType,
+          qty: qtyInput,
+          setQty: setQtyInput,
+          price: priceInput,
+          setPrice: setPriceInput,
+          date: dateInput,
+          setDate: setDateInput,
+          submit: handleAddTransaction,
+        }}
+        onDeleteTransaction={handleDeleteTransaction}
+        importForm={{
+          text: jsonText,
+          setText: setJsonText,
+          error: jsonError,
+          submit: handleJsonImport,
+        }}
+        health={healthScoreDetails}
+        allocations={allocations}
+        insiderDeals={insiderAlerts}
+        emailLogs={emailLogs}
+        email={{
+          address: emailAddress,
+          setAddress: setEmailAddress,
+          enabled: emailAlertsEnabled,
+          setEnabled: setEmailAlertsEnabled,
+          targets: targetAlertsEnabled,
+          setTargets: setTargetAlertsEnabled,
+          technical: technicalAlertsEnabled,
+          setTechnical: setTechnicalAlertsEnabled,
+          onSave: handleSaveEmailSettings,
+        }}
+      />
+      {/* DESKTOP EXPERIENCE (hidden xl:flex xl:flex-col) */}
+      <div className="hidden xl:flex xl:flex-col">
 
       {/* HEADER SECTION */}
       <header className="flex flex-col lg:flex-row justify-between items-start lg:items-center border-b border-[var(--border)] pb-4 sm:pb-6 mb-6 sm:mb-8 gap-4">
@@ -1498,7 +1807,7 @@ export default function Dashboard() {
           </button>
 
           <button
-            onClick={() => fetchStockData(activeSymbols)}
+            onClick={() => fetchStockData(quoteSymbols)}
             disabled={loading}
             className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 border border-[var(--border)] hover:border-[var(--foreground)] text-xs transition-all disabled:opacity-50 font-mono cursor-pointer"
           >
@@ -1577,48 +1886,6 @@ export default function Dashboard() {
         </div>
       </section>
 
-      {/* MOBILE VIEW SEGMENTED CONTROLLER (Visible only on mobile/tablet < xl) */}
-      <div className="xl:hidden flex border border-[var(--border)] bg-black text-xs font-mono mb-4 overflow-x-auto">
-        <button
-          onClick={() => setMobileActiveTab('HOLDINGS')}
-          className={`flex-1 min-w-[80px] py-2.5 text-center font-bold text-xs transition-colors flex items-center justify-center gap-1 ${
-            mobileActiveTab === 'HOLDINGS' ? 'bg-white text-black' : 'text-neutral-400 hover:text-white'
-          }`}
-        >
-          <Layers className="w-3.5 h-3.5" />
-          Holdings
-        </button>
-        <button
-          onClick={() => setMobileActiveTab('CHARTS')}
-          className={`flex-1 min-w-[80px] py-2.5 text-center font-bold text-xs transition-colors flex items-center justify-center gap-1 ${
-            mobileActiveTab === 'CHARTS' ? 'bg-white text-black' : 'text-neutral-400 hover:text-white'
-          }`}
-        >
-          <TrendingUp className="w-3.5 h-3.5" />
-          Charts
-        </button>
-        <button
-          onClick={() => setMobileActiveTab('ALERTS')}
-          className={`flex-1 min-w-[80px] py-2.5 text-center font-bold text-xs transition-colors flex items-center justify-center gap-1 ${
-            mobileActiveTab === 'ALERTS' ? 'bg-white text-black' : 'text-neutral-400 hover:text-white'
-          }`}
-        >
-          <Bell className="w-3.5 h-3.5" />
-          Alerts
-          {activeAlerts.length > 0 && (
-            <span className="w-2 h-2 rounded-full bg-red-500 inline-block"></span>
-          )}
-        </button>
-        <button
-          onClick={() => setMobileActiveTab('ACTIONS')}
-          className={`flex-1 min-w-[80px] py-2.5 text-center font-bold text-xs transition-colors flex items-center justify-center gap-1 ${
-            mobileActiveTab === 'ACTIONS' ? 'bg-white text-black' : 'text-neutral-400 hover:text-white'
-          }`}
-        >
-          <Plus className="w-3.5 h-3.5" />
-          Manage
-        </button>
-      </div>
 
       {/* BULK IMPORT POPUP PANEL */}
       {showJsonImport && (
@@ -1683,7 +1950,7 @@ export default function Dashboard() {
         <div className="xl:col-span-2 flex flex-col gap-8">
           
           {/* ACTIVE HOLDINGS TABLE */}
-          <div className={`border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6 ${mobileActiveTab === 'HOLDINGS' ? 'block' : 'hidden xl:block'}`}>
+          <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6">
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 sm:gap-4 mb-4 sm:mb-6">
               <div>
                 <h2 className="text-base sm:text-lg font-bold tracking-tight uppercase font-mono">
@@ -1807,15 +2074,16 @@ export default function Dashboard() {
                         className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
                       />
                     </th>
-                    {visibleMetrics.includes('expectedReturn') && (
+                    {visibleMetrics.includes('signal') && (
                       <th 
-                        onClick={() => toggleSort('expectedReturn')} 
+                        onClick={() => toggleSort('signal')} 
                         className="py-3 px-4 font-semibold text-right cursor-pointer hover:text-white relative group"
-                        style={{ width: columnWidths.expectedReturn }}
+                        style={{ width: columnWidths.signal }}
+                        title="Momentum signal: percentile rank among liquid NSE stocks (backtested 2006–2026)"
                       >
-                        <span className="flex items-center justify-end gap-1">EXPECTED RETURN {sortBy === 'expectedReturn' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
+                        <span className="flex items-center justify-end gap-1">SIGNAL {sortBy === 'signal' ? (sortOrder === 'asc' ? '↑' : '↓') : <ArrowUpDown className="w-3 h-3 text-neutral-600" />}</span>
                         <div 
-                          onMouseDown={(e) => handleResizeStart('expectedReturn', e)}
+                          onMouseDown={(e) => handleResizeStart('signal', e)}
                           onClick={(e) => e.stopPropagation()}
                           className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-neutral-500 bg-transparent z-10"
                         />
@@ -2035,13 +2303,22 @@ export default function Dashboard() {
                           </td>
                           
                           {/* Dynamic Metric Columns */}
-                          {visibleMetrics.includes('expectedReturn') && (
-                            <td className="py-3 px-4 text-right font-mono font-semibold">
-                              <span className={`px-2 py-0.5 border text-[11px] font-bold ${h.expectedReturnScore >= 75 ? 'border-green-800 text-green-500 bg-green-950/20' : h.expectedReturnScore >= 50 ? 'border-amber-800 text-amber-500 bg-amber-950/20' : 'border-red-800 text-red-500 bg-red-950/20'}`}>
-                                {h.expectedReturnScore}/100
-                              </span>
-                            </td>
-                          )}
+                          {visibleMetrics.includes('signal') && (() => {
+                            const sig = signalFor(signals, h.ticker);
+                            const tone = sig ? LABEL_META[sig.label].tone : 'neutral';
+                            const cls = tone === 'gain' ? 'border-green-800 text-green-500 bg-green-950/20' : tone === 'info' ? 'border-indigo-800 text-indigo-400 bg-indigo-950/20' : tone === 'warn' ? 'border-amber-800 text-amber-500 bg-amber-950/20' : tone === 'loss' ? 'border-red-800 text-red-500 bg-red-950/20' : 'border-neutral-700 text-neutral-400';
+                            return (
+                              <td className="py-3 px-4 text-right font-mono font-semibold">
+                                {sig ? (
+                                  <span className={`px-2 py-0.5 border text-[11px] font-bold ${cls}`} title={`Top ${Math.round((1 - sig.score) * 100)}% on momentum${sig.outside ? ' (ranked against the signal universe)' : ''}`}>
+                                    {sig.label} {Math.round(sig.score * 100)}
+                                  </span>
+                                ) : (
+                                  <span className="text-neutral-600 text-[11px]">—</span>
+                                )}
+                              </td>
+                            );
+                          })()}
                           {visibleMetrics.includes('buySellSuggestion') && (
                             <td className="py-3 px-4 text-right font-mono text-[11px]">
                               <div className="font-semibold text-white">FV: {h.fairValue !== null && h.fairValue !== undefined ? `₹${h.fairValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : '-'}</div>
@@ -2122,7 +2399,7 @@ export default function Dashboard() {
           </div>
 
           {/* HISTORICAL BENCHMARK CHART */}
-          <div className={`border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6 ${mobileActiveTab === 'CHARTS' ? 'block' : 'hidden xl:block'}`}>
+          <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6">
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 sm:gap-4 mb-4 sm:mb-6">
               <div>
                 <h2 className="text-base sm:text-lg font-bold tracking-tight uppercase font-mono flex items-center gap-2">
@@ -2204,7 +2481,7 @@ export default function Dashboard() {
 
           {/* DETAILED TRANSACTION LOG */}
           {!isMaster && (
-            <div className={`border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6 ${mobileActiveTab === 'ACTIONS' ? 'block' : 'hidden xl:block'}`}>
+            <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6">
               <div className="flex items-center justify-between gap-2 mb-4">
                 <h2 className="text-base sm:text-lg font-bold tracking-tight uppercase font-mono">
                   {selectedPortfolio} Logged Transactions
@@ -2264,7 +2541,7 @@ export default function Dashboard() {
         <div className="flex flex-col gap-6 sm:gap-8">
           
           {/* MANAGE PORTFOLIOS & ADD TRANSACTIONS */}
-          <div className={`border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6 ${mobileActiveTab === 'ACTIONS' ? 'block' : 'hidden xl:block'}`}>
+          <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6">
             <h2 className="text-sm font-bold tracking-tight uppercase font-mono mb-4 border-b border-[var(--border)] pb-2">ADD TRANSACTION</h2>
             <form onSubmit={handleAddTransaction} className="flex flex-col gap-4 text-xs">
               <div className="flex flex-col gap-1.5">
@@ -2384,7 +2661,7 @@ export default function Dashboard() {
           </div>
 
           {/* TABBED ADDITIONAL METRICS & ENGINE CONTROL PANEL */}
-          <div className={`border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6 ${mobileActiveTab === 'ALERTS' || mobileActiveTab === 'CHARTS' ? 'block' : 'hidden xl:block'}`}>
+          <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6">
             {/* Tabs selector */}
             <div className="flex border border-[var(--border)] bg-black text-xs font-mono mb-4 sm:mb-6 overflow-x-auto">
               <button
@@ -2769,7 +3046,7 @@ export default function Dashboard() {
           </div>
 
           {/* DYNAMIC VOLATILITY & ALERTS ENGINE */}
-          <div className={`border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6 ${mobileActiveTab === 'ALERTS' ? 'block' : 'hidden xl:block'}`}>
+          <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6">
             <div className="flex items-center gap-2 mb-4 border-b border-[var(--border)] pb-2">
               <h2 className="text-sm font-bold tracking-tight uppercase font-mono">MARKET ANOMALY ALERTS</h2>
               {activeAlerts.length > 0 && (
@@ -2802,7 +3079,7 @@ export default function Dashboard() {
           </div>
 
           {/* LATEST PORTFOLIO NEWS FEED */}
-          <div className={`border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6 ${mobileActiveTab === 'ALERTS' || mobileActiveTab === 'HOLDINGS' ? 'block' : 'hidden xl:block'}`}>
+          <div className="border border-[var(--border)] bg-[var(--card-bg)] p-4 sm:p-6">
             <h2 className="text-sm font-bold tracking-tight uppercase font-mono mb-4 border-b border-[var(--border)] pb-2">TICKER SPECIFIC NEWS</h2>
             <div className="flex flex-col gap-4 max-h-80 overflow-y-auto">
               {portfolioHoldings.length === 0 ? (
@@ -2889,16 +3166,6 @@ export default function Dashboard() {
         </div>
 
       </div>
-
-      {/* MOBILE FLOATING SEARCH ACTION BUTTON */}
-      <div className="xl:hidden fixed bottom-5 right-5 z-40">
-        <button
-          onClick={() => setShowSearchModal(true)}
-          className="bg-[var(--foreground)] text-[var(--background)] p-3.5 rounded-full shadow-2xl flex items-center justify-center border border-[var(--border)] active:scale-95 transition-transform cursor-pointer"
-          title="Search Stocks & Add"
-        >
-          <Search className="w-5 h-5" />
-        </button>
       </div>
 
       {/* STOCK SEARCH & QUICK-ADD MODAL */}
@@ -2912,7 +3179,7 @@ export default function Dashboard() {
       />
 
       {/* FOOTER METRICS EXPLANATIONS AND HELP */}
-      <footer className="border-t border-[var(--border)] mt-12 pt-6 text-[var(--text-muted)] text-[10px] font-mono flex flex-col md:flex-row justify-between gap-4">
+      <footer className="hidden xl:flex border-t border-[var(--border)] mt-12 pt-6 text-[var(--text-muted)] text-[10px] font-mono flex-col md:flex-row justify-between gap-4">
         <div>
           <span>SCREENER CORE SYSTEM V1.2.0. CLOUD PERSISTED OVER SECURE POSTGRESQL.</span>
         </div>
