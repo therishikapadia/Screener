@@ -1,5 +1,6 @@
 'use client';
 
+import '../lib/api-origin'; // must run before any fetch: routes /api calls to Vercel in the Android app
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Plus, 
@@ -162,6 +163,9 @@ export default function Dashboard() {
   // Session State
   const [currentUser, setCurrentUser] = useState<{ id: number; username: string } | null>(null);
   const [sessionLoading, setSessionLoading] = useState(true);
+  // Network failure on launch (bundled app opened offline) — distinct from "not logged in"
+  const [offline, setOffline] = useState(false);
+  const [sessionAttempt, setSessionAttempt] = useState(0);
 
   // Authentication UI State
   const [authMode, setAuthMode] = useState<'LOGIN' | 'SIGNUP'>('LOGIN');
@@ -324,6 +328,7 @@ export default function Dashboard() {
         }
       } catch (e) {
         console.error('Session validation failed', e);
+        setOffline(true);
       } finally {
         setSessionLoading(false);
       }
@@ -340,7 +345,7 @@ export default function Dashboard() {
     }
 
     checkSession();
-  }, []);
+  }, [sessionAttempt]);
 
   // 2. Load portfolios from cloud database
   const loadPortfolios = async () => {
@@ -1470,6 +1475,27 @@ export default function Dashboard() {
       if (activeSymbolsRef.current.length > 0) fetchStockData(activeSymbolsRef.current);
     });
   }, [currentUser]);
+
+  // Offline on launch: keep the user's session, just ask to retry
+  if (offline && !currentUser) {
+    return (
+      <div className="flex flex-col min-h-dvh bg-[var(--app-bg)] text-[var(--text-1)] justify-center items-center gap-3 px-8 text-center">
+        <Logo size={64} className="rounded-[18px] mb-3" />
+        <h1 className="text-xl font-semibold">You&apos;re offline</h1>
+        <p className="text-[15px] text-[var(--text-2)] max-w-xs">Screener needs an internet connection to load your portfolio and live prices.</p>
+        <Button
+          className="mt-4 w-full max-w-xs"
+          onClick={() => {
+            setOffline(false);
+            setSessionLoading(true);
+            setSessionAttempt((n) => n + 1);
+          }}
+        >
+          Try again
+        </Button>
+      </div>
+    );
+  }
 
   // Loading Session Screen
   if (sessionLoading) {

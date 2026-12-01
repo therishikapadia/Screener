@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a debug APK into ./Screener.apk
+# Build a debug APK into ./Screener.apk with the UI bundled inside (talks to the API at $API_ORIGIN)
 # Capacitor 8 needs JDK 21 to run Gradle; some plugins also request a JDK 17 toolchain.
 # Override JDK21_HOME / JDK17_HOME if your JDKs aren't the Homebrew ones.
 set -euo pipefail
@@ -16,6 +16,13 @@ fi
 TOOLCHAINS="$JDK21_HOME"
 [ -x "$JDK17_HOME/bin/java" ] && TOOLCHAINS="$JDK17_HOME,$JDK21_HOME"
 
+# 1. Bundle the UI: static export of the app into ./out (API routes excluded)
+API_ORIGIN="${API_ORIGIN:-https://screener-tracker.vercel.app}"
+rm -rf out
+BUILD_TARGET=capacitor NEXT_PUBLIC_API_ORIGIN="$API_ORIGIN" npx next build
+[ -f out/index.html ] || { echo "Static export failed: out/index.html missing" >&2; exit 1; }
+
+# 2. Copy it into the Android project and build
 npx cap sync android
 (
   cd android

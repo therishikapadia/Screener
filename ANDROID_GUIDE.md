@@ -33,32 +33,27 @@ npx cap run android
 ```
 
 ### Option C: Live Reload (Hot Reloading while Developing)
-To connect the Android WebView to your local machine server while developing:
-1. Find your computer's local IP (e.g., `192.168.1.5`).
-2. Update `capacitor.config.ts`:
-```ts
-server: {
-  url: 'http://192.168.1.5:3000',  // dev only — never ship cleartext
-  cleartext: true
-}
-```
-3. Run `npx cap sync android` and run the app. All edits reflect immediately on your phone!
+Point the app at your dev server instead of the bundled UI:
+1. Find your computer's local IP (e.g. `192.168.1.5`) and run `npm run dev`.
+2. `CAP_SERVER_URL=http://192.168.1.5:3000 npx cap sync android`, then run the app. Edits show up on your phone immediately.
+3. Run `npm run apk` (or a plain `npx cap sync android`) afterwards to go back to the bundled UI. Never ship a build with `CAP_SERVER_URL` set.
 
-### Option D: Production APK (points at Vercel)
-The app is a native shell around the deployed site (`server.url` in `capacitor.config.ts`).
-The site needs its API routes (auth cookies, Neon, Yahoo Finance), so it can't be bundled as a static export.
+### Option D: Production APK (UI bundled in the app)
+The screens are **bundled inside the APK**. `npm run apk` statically exports the Next.js UI (`BUILD_TARGET=capacitor`, output in `out/`) and Capacitor packages it.
+The app still gets its data from the deployed API on Vercel (`https://screener-tracker.vercel.app/api/...`). Requests go out through `CapacitorHttp`, so there's no CORS and the login cookie lives in the native cookie jar.
 
 **What this means:**
-- **UI/code changes ship by deploying to Vercel**: installed apps pick them up on next launch. No APK rebuild is needed.
-- **Rebuild the APK only** when `capacitor.config.ts`, native plugins, icons or anything in `android/` change.
-- If the site can't load (offline), the app shows the bundled `capacitor-www/offline.html` page with a retry button.
+- **UI changes need a new APK.** Deploying to Vercel does not change the installed app's screens.
+- **API changes reach installed apps on deploy.** Keep `/api` responses backwards compatible with APKs already out there.
+- **The app opens without internet.** If the API is unreachable it shows a "You're offline" screen with a retry button.
+- **Live reload while developing:** `CAP_SERVER_URL=http://<your-ip>:3000 npx cap sync android`, then run `npm run dev`.
 
 **Requirements:** JDK 21 (`brew install openjdk@21`). Capacitor 8 requires it, and some plugins also request a JDK 17 toolchain (`openjdk@17`).
 
 ```bash
-npm run apk          # cap sync + gradle assembleDebug → ./Screener.apk
+npm run apk          # static export → cap sync → gradle assembleDebug → ./Screener.apk
 ```
-Set `JDK21_HOME` / `JDK17_HOME` if your JDKs aren't the Homebrew ones (see `scripts/build-apk.sh`).
+Set `JDK21_HOME` / `JDK17_HOME` if your JDKs aren't the Homebrew ones, and `API_ORIGIN` to point the app at a different backend (see `scripts/build-apk.sh`).
 
 > Don't commit `Screener.apk`: it's a 12 MB binary that bloats git history. Attach it to a GitHub Release instead.
 
